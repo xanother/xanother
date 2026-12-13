@@ -205,7 +205,13 @@ static void retire_free_cbs(struct x12_conn *c, struct x12_retire *e,
         }
     }
 }
-
+static void emit_copy_present(uint64_t token, uint64_t ns, uint32_t outs) {
+    for (int out = 0; out < X12_OUTPUT_SLOTS; out++) {
+        if (outs & (1u << out)) {
+            x12_output_present(out, token, X12_OUTPUT_PRESENT_KIND_COPY, ns);
+        }
+    }
+}
 void x12_frame_drain(struct x12_conn *c, struct x12_surface_state *s) {
     while (s->n_retire > 0) {
         struct x12_retire *e = &s->retire[0];
@@ -222,13 +228,7 @@ void x12_frame_drain(struct x12_conn *c, struct x12_surface_state *s) {
         // the outputs hear about every frame that reached their screen,
         // the token names its commit and the time is the scanout moment
         if (e->shown) {
-            for (int out = 0; out < X12_OUTPUT_SLOTS; out++) {
-                if (e->shown_outs & (1u << out)) {
-                    x12_output_present(out, e->token,
-                                       X12_OUTPUT_PRESENT_KIND_COPY,
-                                       e->shown_ns);
-                }
-            }
+            emit_copy_present(e->token, e->shown_ns, e->shown_outs);
         }
         if (e->fence >= 0) {
             close(e->fence);
@@ -266,17 +266,24 @@ static void drain_force(struct x12_conn *c, struct x12_surface_state *s,
 }
 
 void x12_frame_presented(struct x12_conn *c, uint32_t surface_id, uint64_t ns,
-                         uint32_t outs) {
+                         uint32_t outs, int synchronous) {
     struct x12_object *o = x12_objects_get(&c->objects, surface_id);
     if (!o || o->kind != OBJ_SURFACE) {
         return;
     }
-    // the compositor paints and pushes this frame to the host right
-    // now, the retire later reports the moment as the scanout time. the
-    // mask names the outputs whose screens carried the pixels
-    o->as.surface.shown = 1;
-    o->as.surface.shown_ns = ns;
-    o->as.surface.shown_outs |= outs;
+    struct x12_surface_state *s = &o->as.surface;
+    if (!s->has_frame || !s->has_current) {
+        return;
+    }
+    if (synchronous) {
+        // Repainting the same commit can expose it on new outputs.
+        // Send one event per output while keeping buffer ownership intact.
+        emit_copy_present(s->token, ns, outs & ~s->shown_outs);
+    } else {
+        s->shown = 1;
+        s->shown_ns = ns;
+    }
+    s->shown_outs |= outs;
 }
 
 void x12_frame_destroy(struct x12_conn *c, struct x12_surface_state *s) {
