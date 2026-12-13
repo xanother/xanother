@@ -97,9 +97,6 @@ def main():
         s.request("x12_surface", "damage", 30, x=0, y=0, width=48, height=32)
         s.request("x12_surface", "commit", 30)
         t0 = s.wait_for("committed")["args"]["token"]
-        # the frame on screen retires at the next commit
-        s.request("x12_surface", "commit", 30)
-        s.wait_for("committed")
         pr = s.wait_for("present")
         assert pr["object"] == 3, pr
         assert pr["args"]["commit_token"] == t0, (pr, t0)
@@ -108,30 +105,28 @@ def main():
         print("  - present token %d kind copy at ns %d" % (
             pr["args"]["commit_token"], pr["timestamp_ns"]))
 
-        stage("each commit gets its own feedback in commit order")
+        stage("each presented commit gets its own feedback in commit order")
         s.request("x12_surface", "damage", 30, x=0, y=0, width=48, height=32)
         s.request("x12_surface", "commit", 30)
         t1 = s.wait_for("committed")["args"]["token"]
-        s.request("x12_surface", "commit", 30)
-        s.wait_for("committed")
         pr2 = s.wait_for("present")
         assert pr2["args"]["commit_token"] == t1, (pr2, t1)
         assert t1 != t0
         print("  - second present token %d, tokens advance" % t1)
 
-        stage("frame callback and present travel the same retirement")
+        stage("present arrives before the frame callback retires")
         s.request("x12_surface", "frame", 30, callback=23)
         s.register("x12_callback", 23)
         s.request("x12_surface", "damage", 30, x=0, y=0, width=48, height=32)
         s.request("x12_surface", "commit", 30)
         t2 = s.wait_for("committed")["args"]["token"]
+        pr3 = s.wait_for("present")
+        assert pr3["args"]["commit_token"] == t2, (pr3, t2)
         s.request("x12_surface", "commit", 30)
         s.wait_for("committed")
         done = s.wait_for("done")
         assert done["object"] == 23
-        pr3 = s.wait_for("present")
-        assert pr3["args"]["commit_token"] == t2, (pr3, t2)
-        print("  - done and present both landed for token %d" % t2)
+        print("  - present and subsequent done both landed for token %d" % t2)
 
         stage("a release drops the binding, presents stop")
         s.request("x12_output", "release", 3)
