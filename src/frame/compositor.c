@@ -57,6 +57,12 @@ static void damage_add(int32_t x, int32_t y, uint32_t w, uint32_t h) {
     if (full_damage) {
         return;
     }
+    for (int i = 0; i < n_frame_damage; i++) {
+        const struct x12_rect *r = &frame_damage[i];
+        if (r->x == x && r->y == y && r->w == w && r->h == h) {
+            return;
+        }
+    }
     if (n_frame_damage >= X12_FRAME_DAMAGE) {
         full_damage = 1;
         return;
@@ -381,7 +387,7 @@ int x12_comp_pass(struct x12_conn *conns, size_t n) {
     }
 
     int repaint_all = full_damage;
-    struct x12_rect clip;
+    struct x12_rect clip = { .x = 0, .y = 0, .w = fb_w, .h = fb_h };
     if (repaint_all) {
         clip.x = 0;
         clip.y = 0;
@@ -498,6 +504,8 @@ int x12_comp_pass(struct x12_conn *conns, size_t n) {
         uint32_t outs = shown_mask(v, rects, n_rects);
         if (outs) {
             x12_frame_presented(v->client, v->surface_id, shown, outs);
+            x12_frame_presented(v->client, v->surface_id, shown, outs,
+                                x12_backend == &x12_backend_headless);
         }
     }
     return 1;
