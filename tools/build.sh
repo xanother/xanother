@@ -14,7 +14,7 @@ cd "$(dirname "$0")/.."
 
 python3 tools/x12gen.py --lang c --out-dir build/gen
 
-CFLAGS="-std=c11 -D_GNU_SOURCE -Wall -Wextra -Werror -I src/wire -I src/core -I src/frame -I src/render -I src/backend -I src/input -I src/data -I build/gen"
+CFLAGS="-std=c11 -O2 -D_GNU_SOURCE -Wall -Wextra -Werror -I src/wire -I src/core -I src/frame -I src/render -I src/backend -I src/input -I src/data -I build/gen"
 # system headers hide behind pkg-config on some machines - ask for the
 # gles3 set first and fall back to gles2, no pkg-config at all just
 # leaves the default include paths
