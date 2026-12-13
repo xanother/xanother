@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 // headless backend, no host at all: the canvas geometry comes from the
-// command line and every present is written out as a ppm dump. it also
+// command line and --ppm enables a dump on every present. it also
 // carries the test bench affordances: one to four heads tile the
 // canvas and host commands drive mode changes and hotplug at runtime
 
@@ -15,7 +15,7 @@
 
 // the per head mode, heads tile left to right on top of it
 static uint32_t canvas_w = 640, canvas_h = 480;
-static const char *ppm_path = "build/framebuffer.ppm";
+static const char *ppm_path;
 static int heads = 1;
 // hotplug state for the test bench, one head can go dark and come back
 // on the same instance
@@ -52,9 +52,7 @@ static int init(int argc, char **argv) {
     if (h) {
         canvas_h = (uint32_t)strtoul(h, 0, 10);
     }
-    if (p) {
-        ppm_path = p;
-    }
+    ppm_path = p;
     if (n) {
         heads = (int)strtol(n, 0, 10);
     }
@@ -92,28 +90,39 @@ static void present(const uint32_t *fb, const struct x12_rect *rects,
     // the whole frame so asserts stay independent of damage regions
     (void)rects;
     (void)n_rects;
+    if (!ppm_path) {
+        return;
+    }
     uint32_t fw, fh;
     get_size(&fw, &fh);
     if (fw == 0) {
         return;
     }
+    size_t row_bytes = (size_t)fw * 3;
+    uint8_t *rgb = malloc(row_bytes);
+    if (!rgb) {
+        return;
+    }
     FILE *f = fopen(ppm_path, "wb");
     if (!f) {
+        free(rgb);
         return;
     }
     fprintf(f, "P6\n%u %u\n255\n", fw, fh);
     for (uint32_t y = 0; y < fh; y++) {
-        for (uint32_t x = 0; x < fw; x++) {
-            uint32_t v = fb[(size_t)y * fw + x];
-            uint8_t rgb[3] = {
-                (uint8_t)((v >> 16) & 255),
-                (uint8_t)((v >> 8) & 255),
-                (uint8_t)(v & 255),
-            };
-            fwrite(rgb, 1, 3, f);
+      const uint32_t *row = fb + (size_t)y * fw;
+        for (size_t x = 0; x < fw; x++) {
+            uint32_t v = row[x];
+            rgb[3 * x] = (uint8_t)(v >> 16);
+            rgb[3 * x + 1] = (uint8_t)(v >> 8);
+            rgb[3 * x + 2] = (uint8_t)v;
+        }
+        if (fwrite(rgb, 1, row_bytes, f) != row_bytes) {
+            break;
         }
     }
     fclose(f);
+    free(rgb)
 }
 
 static int output_count(void) {
