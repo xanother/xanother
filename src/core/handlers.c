@@ -493,8 +493,9 @@ int x12_handle_surface(struct x12_conn *c, uint32_t object,
             }
         }
         x12_objects_free(&c->objects, object);
-        // the pixels it showed are gone, the area needs a repaint
-        x12_comp_full_damage();
+        if (view >= 0) {
+          x12_comp_full_damage();
+        }
         return 0;
     }
     if (strcmp(msg->name, "set_buffer") == 0) {
