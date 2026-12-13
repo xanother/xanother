@@ -122,7 +122,7 @@ static void present(const uint32_t *fb, const struct x12_rect *rects,
         }
     }
     fclose(f);
-    free(rgb)
+    free(rgb);
 }
 
 static int output_count(void) {
