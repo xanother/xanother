@@ -503,7 +503,6 @@ int x12_comp_pass(struct x12_conn *conns, size_t n) {
         const struct x12_winview *v = x12_windows_at(i);
         uint32_t outs = shown_mask(v, rects, n_rects);
         if (outs) {
-            x12_frame_presented(v->client, v->surface_id, shown, outs);
             x12_frame_presented(v->client, v->surface_id, shown, outs,
                                 x12_backend == &x12_backend_headless);
         }
