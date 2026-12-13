@@ -40,7 +40,7 @@ void x12_cpu_blend_view(uint32_t *fb, uint32_t fb_w, uint32_t fb_h,
                      ? clip->x + (int32_t)clip->w
                      : view->x + (int32_t)view->w;
     int32_t y1 = clip->y + (int32_t)clip->h < view->y + (int32_t)view->h
-                     ? clip->y + (int32_t)clip->h;
+                     ? clip->y + (int32_t)clip->h
                      : view->y + (int32_t)view->h;
     x0 = x0 < 0 ? 0 : x0;
     y0 = y0 < 0 ? 0 : y0;
