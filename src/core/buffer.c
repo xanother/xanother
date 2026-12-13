@@ -240,7 +240,7 @@ static int mapping_readable(uint8_t *map, size_t size) {
     if (sigaction(SIGBUS, &sa, &old) != 0) {
         return 0;
     }
-    int ok = 1;
+    volatile int ok = 1;
     if (sigsetjmp(probe_env, 1) == 0) {
         probe_active = 1;
         // the last page is where a truncated export bites, the first
