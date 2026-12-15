@@ -1,5 +1,3 @@
-# Xanother
-
 ## What xanother (X12) is and why it, and not the others
 
 Xanother (X12) is a display server - not a fork of Xorg and not a wrapper around it, but a new implementation with different priorities. Networking, isolation and explicit sync are the foundation here, not add-ons.
@@ -23,7 +21,7 @@ Dependencies (Debian/Ubuntu):
 
 ```
 build-essential pkg-config python3 python3-yaml
-libdrm-dev libgbm-dev libxkbcommon-dev libudev-dev
+libsystemd-dev libegl-dev libgles-dev libdrm-dev libgbm-dev libxkbcommon-dev libudev-dev
 libssl-dev zlib1g-dev
 meson ninja-build
 libpixman-1-dev x11proto-dev libxkbfile-dev libxfont-dev libxcvt-dev
@@ -31,8 +29,7 @@ libepoxy-dev libglvnd-dev mesa-common-dev libgl1-mesa-dev libxshmfence-dev
 libinput-dev
 ```
 
-`libinput-dev` is optional: a build without it compiles the seat input
-to a stub and `--evdev` stays the input path.
+`libinput-dev` is optional: a build without it compiles the seat input to a stub and `--evdev` stays the input path.
 
 Build:
 
@@ -41,9 +38,21 @@ python3 tools/x12gen.py --lang check
 sh tools/build.sh                      # everything builds into build/
 ```
 
+For just the server and the C tests, run `sh tools/build.sh --core-only`.
+
 Output: `x12-server` (the server), `Xx12` (the bridge for X11 applications), `c_roundtrip`, `c_gpu_contract`, `c_gbm_present` (test utilities).
 
 The bridge is built from the vendored xorg xserver in `third-party/` - this is deliberate, not duplication: that is how X11 applications get a real DIX with nothing substituted. you do not build it separately, but `sh tools/bridge_build.sh` stays around for rebuilding just the bridge.
+
+## Source and tests
+
+- `src/core` and `src/wire` implement protocol objects and transport.
+- `src/frame`, `src/render`, and `src/backend` handle composition, rendering, and output.
+- `src/input` and `src/data` route seat events and selections.
+- `src/server` starts the display server. `src/bridge/hw-x12` hosts X11 compatibility.
+- `tools` contains build, session, and application launchers. `tests` covers the server and bridge.
+
+Run `sh tools/test.sh` after building. Bridge tests need an environment that can create local X11 sockets. The mixed-output test needs `libxcb-present`.
 
 ## How to run
 
@@ -64,7 +73,9 @@ sh tools/x12start -ppm frame.ppm      # keep the frame on disk
 
 Options: `-d` display for the bridge, `-s` canvas size, `-sock` listen address, `-ppm`, `-kms`, `-gpu` / `-no-gpu`, `-grants` (comma-separated process names the isolation lets see the window tree). with neither `-ppm` nor `-kms` the picture goes to the real drm screen when there is one and falls back to a ppm file when there is not - the path is printed at startup. the drm screen needs a free card, so stop the login manager and run from a tty, exactly like startx. the x keyboard compiler (`x11-xkb-utils` on deb, `xorg-xkbcomp` on arch) is needed to build the keymap.
 
-zero-copy is the default, not a switch: `x12start` blends on the gl canvas whenever a render node exists, the dmabuf exports go straight into scanout, and a gl stack that does not come up walks back to the cpu path on its own (`-no-gpu` holds it off). desktop shells (xfce, kde, gnome, mate, lxqt panels and daemons) come granted by default - they read the ewmh properties off the root window and starve without them; a full desktop session starts like `sh tools/x12start -kms dbus-run-session -- xfce4-session`.
+The launcher requests GL when a render node exists. The server first checks driver-selected modifiers against active KMS planes, then tries a linear GBM pair. If that fails, it reads the GL canvas back into CPU memory. Use `-no-gpu` for CPU composition. The log shows the selected path.
+
+desktop shells (xfce, kde, gnome, mate, lxqt panels and daemons) come granted by default - they read the ewmh properties off the root window and starve without them; a full desktop session starts like `sh tools/x12start -kms dbus-run-session -- xfce4-session`.
 
 The long form, piece by piece - server first. The first argument is the address, in three forms:
 
@@ -80,7 +91,7 @@ Flags: `--ppm PATH` (headless mode, the server writes the frame after every draw
 
 TLS: the server needs `X12_TLS_CERT` and `X12_TLS_KEY`; the client verifies the certificate against `X12_TLS_CA` or turns verification off with `X12_TLS_INSECURE=1`. how long a disconnected session stays alive is `X12_SESSION_TTL_MS` (30 seconds by default).
 
-NVIDIA: the proprietary driver needs `nvidia-drm modeset=1` (`modprobe nvidia_drm modeset=1`) and its gbm backend (`libnvidia-egl-gbm`) before `--gpu` and `--kms` can put the canvas and the scanout pair on the card. the gpu engine tries the gbm path on the render node first, then the egl device enumeration (`EGL_PLATFORM_DEVICE_EXT`), then the surfaceless fallback - a driver without a working gbm still gets its gpu canvas, only the direct scanout pair walks back to the cpu path. both the gpu engine and the kms backend print the drm driver name at startup and say exactly which switch is missing, so a silent fallback is distinguishable from the real thing.
+NVIDIA requires DRM KMS and a compatible GBM backend. The KMS backend prefers a card with a connected monitor and asks libdrm for its render node. Override these choices with `X12_KMS_NODE` and `X12_GPU_NODE` in the launcher. A named device is tried via GBM and then EGL device enumeration. A failure falls back to CPU composition. Hardware support requires testing with your driver and display.
 
 The bridge connects to the server as an ordinary client:
 

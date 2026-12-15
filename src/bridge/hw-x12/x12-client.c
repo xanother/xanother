@@ -6,10 +6,14 @@
 // root, dix renders into the shared pool and the shadow layer pushes
 // the dirty strips out through this file
 
+#include <fcntl.h>
+#include <limits.h>
+#include <poll.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/socket.h>
 #include <unistd.h>
 
 #include "libx12.h"
@@ -38,10 +42,12 @@ static int conf_pending;
 static struct x12_bridge_out outs[X12_BRIDGE_MAX_OUTS];
 static int n_outs;
 static uint32_t outs_generation;
+static int output_control = -1;
 // set once the session asked for fullscreen, the mode then belongs to
 // the surface whole and the placement origin subtraction turns off
 static int fullscreen_requested;
 static uint32_t seat_id, ptr_id, kbd_id;
+static int relative_motion_supported;
 static uint32_t max_w, max_h;
 // a resize the release gate refused, replayed from the block handler
 static uint32_t pend_w, pend_h;
@@ -56,6 +62,64 @@ static int buf_retired_n;
 static uint32_t dmabuf_ids[X12_DMABUF_SLOTS];
 static int dmabuf_slots;
 
+// Keep cursor credits separate from the desktop swap chain.
+static struct {
+    uint32_t surface, buffers[2], *map;
+    uint32_t pending[64 * 64];
+    int busy[2], queued, hx, hy;
+} pointer_image;
+
+int x12_bridge_cursor_init(void)
+{
+    if (!session || !ptr_id || pointer_image.map) return pointer_image.map != NULL;
+    uint32_t pool;
+    size_t bytes = sizeof pointer_image.pending;
+    int fd = x12c_pool_create(session, bufman_id, 2 * bytes, &pool, NULL);
+    if (fd < 0) return 0;
+    void *map = mmap(NULL, 2 * bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    close(fd);
+    if (map == MAP_FAILED) return 0;
+    for (int i = 0; i < 2; i++) {
+        if (x12c_buffer_create(session, pool, i*bytes, 64, 64, 0x34325241u,
+                               &pointer_image.buffers[i], NULL)) goto fail;
+    }
+    pointer_image.surface = x12c_reserve(session, "x12_surface", NULL);
+    x12_arg cr = { .u64 = pointer_image.surface };
+    if (!cr.u64 || x12c_call(session, "x12_compositor", "create_surface", comp_id,
+                             &cr, 1)) goto fail;
+    pointer_image.map = map;
+    return 1;
+fail:
+    munmap(map, 2 * bytes);
+    return 0;
+}
+
+void x12_bridge_cursor(const uint32_t *pixels, int hot_x, int hot_y)
+{
+    uint32_t surface = pixels ? pointer_image.surface : 0;
+    pointer_image.queued = 0;
+    if (pixels) {
+        int i = pointer_image.busy[0] ? 1 : 0;
+        if (pointer_image.busy[i]) {
+            memcpy(pointer_image.pending, pixels, sizeof pointer_image.pending);
+            pointer_image.hx = hot_x;
+            pointer_image.hy = hot_y;
+            pointer_image.queued = 1;
+            return;
+        }
+        memcpy(pointer_image.map + i*64*64, pixels, sizeof pointer_image.pending);
+        x12_arg buf = { .u64 = pointer_image.buffers[i] };
+        x12_arg damage[] = {{.i64=0}, {.i64=0}, {.u64=64}, {.u64=64}};
+        if (x12c_call(session, "x12_surface", "set_buffer", surface, &buf, 1) ||
+            x12c_call(session, "x12_surface", "damage", surface, damage, 4) ||
+            x12c_call(session, "x12_surface", "commit", surface, NULL, 0)) return;
+        pointer_image.busy[i] = 1;
+    }
+    x12_arg args[] = {{.u64=0}, {.u64=surface}, {.i64=hot_x}, {.i64=hot_y}};
+    x12c_call(session, "x12_pointer", "set_cursor", ptr_id, args, 4);
+    x12c_flush(session);
+}
+
 static void on_event(x12c *c, const x12c_proxy *p,
                      const x12_msg_desc *desc, const x12_arg *args,
                      size_t nargs)
@@ -67,8 +131,20 @@ static void on_event(x12c *c, const x12c_proxy *p,
         welcomed = 1;
         return;
     }
+    if (strcmp(p->iface->name, "x12_registry") == 0 && !strcmp(desc->name, "global") &&
+        nargs >= 2 && args[0].str_len == sizeof("x12_seat") - 1 &&
+        !memcmp(args[0].str, "x12_seat", args[0].str_len))
+        relative_motion_supported = args[1].u64 >= 3;
     if (strcmp(p->iface->name, "x12_buffer") == 0 &&
         strcmp(desc->name, "release") == 0) {
+        for (int i = 0; i < 2; i++) {
+            if (p->id == pointer_image.buffers[i]) {
+                pointer_image.busy[i] = 0;
+                if (pointer_image.queued)
+                    x12_bridge_cursor(pointer_image.pending, pointer_image.hx, pointer_image.hy);
+                return;
+            }
+        }
         if (p->id == buf_id || p->id == dmabuf_ids[0] ||
             p->id == dmabuf_ids[1]) {
             // the server is done reading the committed frame, the
@@ -103,6 +179,9 @@ static void on_event(x12c *c, const x12c_proxy *p,
                 continue;
             }
             if (strcmp(desc->name, "mode") == 0 && nargs >= 3) {
+                if (out->live && (out->mode_w != args[0].u64 ||
+                    out->mode_h != args[1].u64 || out->refresh_millihz != args[2].u64))
+                    outs_generation++;
                 out->mode_w = (uint32_t)args[0].u64;
                 out->mode_h = (uint32_t)args[1].u64;
                 out->refresh_millihz = (uint32_t)args[2].u64;
@@ -118,6 +197,8 @@ static void on_event(x12c *c, const x12c_proxy *p,
                     outs_generation++;
                 }
             } else if (strcmp(desc->name, "geometry") == 0 && nargs >= 2) {
+                if (out->org_x != args[0].i64 || out->org_y != args[1].i64)
+                    outs_generation++;
                 out->org_x = (int32_t)args[0].i64;
                 out->org_y = (int32_t)args[1].i64;
                 out->have_geom = 1;
@@ -129,7 +210,7 @@ static void on_event(x12c *c, const x12c_proxy *p,
                 // the flip kind is the real vblank the present
                 // extension completes against, a copy lands between
                 // flips and only stamps the moment
-                x12_present_flip_seen(x12c_last_event_ts(session),
+                x12_present_flip_seen(o, x12c_last_event_ts(session),
                                       nargs >= 2 &&
                                       args[1].u64 ==
                                       X12_OUTPUT_PRESENT_KIND_FLIP);
@@ -142,14 +223,21 @@ static void on_event(x12c *c, const x12c_proxy *p,
     // the dix queues; coords are surface local fixed24p8 and the keys
     // are evdev codes
     if (p->id == ptr_id) {
-        if (strcmp(desc->name, "motion") == 0 && nargs >= 3) {
+        if (strcmp(desc->name, "enter") == 0 && nargs >= 4) {
+            x12_bridge_input_enter((int32_t)(args[2].i64 >> 8),
+                                    (int32_t)(args[3].i64 >> 8));
+        } else if (strcmp(desc->name, "motion") == 0 && nargs >= 3) {
             x12_bridge_input_motion((int32_t)(args[1].i64 >> 8),
                                     (int32_t)(args[2].i64 >> 8));
+        } else if (!strcmp(desc->name, "motion_relative") && nargs >= 5) {
+            x12_bridge_input_relative_motion((int32_t)(args[1].i64 >> 8),
+                                             (int32_t)(args[2].i64 >> 8),
+                                             args[3].i64 / 256.0, args[4].i64 / 256.0);
         } else if (strcmp(desc->name, "button") == 0 && nargs >= 3) {
             x12_bridge_input_button((uint32_t)args[1].u64,
                                     args[2].u64 == 0);
         } else if (strcmp(desc->name, "axis") == 0 && nargs >= 2) {
-            x12_bridge_input_axis((int32_t)args[0].i64,
+            x12_bridge_input_axis((int32_t)args[0].u64,
                                   (int32_t)args[1].i64);
         }
         return;
@@ -179,6 +267,14 @@ static void on_event(x12c *c, const x12c_proxy *p,
 
 int x12_bridge_start(const char *sock_path)
 {
+    const char *control = getenv("X12_OUTPUT_CONTROL_FD");
+    if (control) {
+        char *end;
+        long fd = strtol(control, &end, 10);
+        if (!*end && fd >= 3 && fd <= INT_MAX && fcntl((int)fd, F_SETFD, FD_CLOEXEC) == 0)
+            output_control = (int)fd;
+        unsetenv("X12_OUTPUT_CONTROL_FD");
+    }
     const char *mw = getenv("X12_BRIDGE_MAX_W");
     const char *mh = getenv("X12_BRIDGE_MAX_H");
     max_w = mw ? (uint32_t)atoi(mw) : X12_BRIDGE_MAX_DEFAULT;
@@ -186,6 +282,9 @@ int x12_bridge_start(const char *sock_path)
     if (!max_w || !max_h || max_w > 8192 || max_h > 8192) {
         max_w = max_h = X12_BRIDGE_MAX_DEFAULT;
     }
+    // Size the first X root before the initial swapchain allocation.
+    const char *fullscreen = getenv("X12_BRIDGE_FULLSCREEN");
+    fullscreen_requested = fullscreen && !strcmp(fullscreen, "1");
     session = x12c_connect(sock_path, on_event);
     if (!session) {
         return 0;
@@ -226,7 +325,7 @@ int x12_bridge_start(const char *sock_path)
     for (int i = 0; i < 100; i++) {
         int ready = 1;
         for (int o = 0; o < n_outs; o++) {
-            if (!outs[o].have_mode) {
+            if (!outs[o].have_mode || !outs[o].have_geom) {
                 ready = 0;
             }
         }
@@ -249,6 +348,9 @@ int x12_bridge_start(const char *sock_path)
                   1) != 0) {
         return 0;
     }
+    if (relative_motion_supported &&
+        x12c_call(session, "x12_pointer", "enable_relative_motion", ptr_id, NULL, 0))
+        return 0;
     return 1;
 }
 
@@ -292,7 +394,6 @@ int x12_bridge_output_setup(uint32_t width, uint32_t height,
     }
     // the buffer rides to the server before the first real copy, the
     // pool starts black so the mapping shows a clean frame
-    memset(pool_pix, 0, pool_size);
 
     if (x12c_buffer_create(session, pool_id, 0, surf_w, surf_h,
                            X12_FORMAT_XR24, &buf_id, 0) != 0) {
@@ -408,7 +509,7 @@ static int do_resize(uint32_t w, uint32_t h)
 
 int x12_bridge_resize(uint32_t w, uint32_t h)
 {
-    if (w == surf_w && h == surf_h) {
+    if (buf_id && w == surf_w && h == surf_h) {
         return 1;
     }
     if (!w || !h || w > max_w || h > max_h) {
@@ -454,13 +555,17 @@ int x12_bridge_preferred_size(uint32_t *w, uint32_t *h)
     // clear by shrinking the canvas by the origin
     uint32_t cw = 0, ch = 0;
     for (int o = 0; o < n_outs; o++) {
+        if (!outs[o].live) continue;
         if (!outs[o].have_mode) {
             return 0;
         }
-        cw += outs[o].mode_w;
-        if (outs[o].mode_h > ch) {
-            ch = outs[o].mode_h;
-        }
+        if (!outs[o].mode_w || !outs[o].mode_h) continue;
+        uint64_t right = (uint64_t)(outs[o].have_geom && outs[o].org_x >= 0 ?
+                                    (uint32_t)outs[o].org_x : cw) + outs[o].mode_w;
+        uint64_t bottom = (uint64_t)(outs[o].org_y > 0 ? outs[o].org_y : 0) + outs[o].mode_h;
+        if (right > 8192 || bottom > 8192) return 0;
+        if (right > cw) cw = (uint32_t)right;
+        if (bottom > ch) ch = (uint32_t)bottom;
     }
     if (!cw || !ch) {
         return 0;
@@ -480,6 +585,53 @@ int x12_bridge_preferred_size(uint32_t *w, uint32_t *h)
     }
     if (h) {
         *h = ch;
+    }
+    return 1;
+}
+
+static int monitor_request(const struct x12_monitor_request *req, struct x12_monitor_reply *reply)
+{
+    if (output_control < 0) return 0;
+    struct pollfd p = {.fd = output_control, .events = POLLIN};
+    if (send(output_control, req, sizeof *req, MSG_NOSIGNAL) == (ssize_t)sizeof *req &&
+        poll(&p, 1, 4000) > 0 && (p.revents & POLLIN) &&
+        recv(output_control, reply, sizeof *reply, MSG_TRUNC) == (ssize_t)sizeof *reply)
+        return reply->ok;
+    close(output_control);
+    output_control = -1;
+    return 0;
+}
+
+int x12_bridge_output_control(void)
+{
+    return output_control >= 0;
+}
+
+uint32_t x12_bridge_list_modes(unsigned index, struct x12_monitor_mode *modes)
+{
+    if (index >= (unsigned)n_outs) return 0;
+    struct x12_monitor_request req = {.command = X12_MONITOR_LIST, .output = outs[index].instance};
+    struct x12_monitor_reply reply;
+    if (!monitor_request(&req, &reply) || reply.count > X12_MONITOR_MODES) return 0;
+    memcpy(modes, reply.modes, reply.count * sizeof *modes);
+    return reply.count;
+}
+
+int x12_bridge_configure_output(unsigned index, int x, int y, struct x12_monitor_mode mode)
+{
+    if (index >= (unsigned)n_outs) return 0;
+    struct x12_bridge_out *out = &outs[index];
+    struct x12_monitor_request req = {
+        .command = X12_MONITOR_CONFIGURE, .output = out->instance, .x = x, .y = y, .mode = mode
+    };
+    struct x12_monitor_reply reply;
+    if (!monitor_request(&req, &reply)) return 0;
+    out->mode_w = mode.width;
+    out->mode_h = mode.height;
+    out->refresh_millihz = mode.refresh_millihz;
+    if (mode.width) {
+        out->org_x = x;
+        out->org_y = y;
     }
     return 1;
 }
@@ -517,8 +669,11 @@ int x12_bridge_gate_open(void)
 // that follows publishes them all at once. the pump runs one commit
 // per flush - a commit per box closed the gate on the first box and
 // the rest of the flush silently never reached the server
-void x12_bridge_damage_rows(int y0, int y1)
+void x12_bridge_damage_rect(int x0, int y0, int x1, int y1)
 {
+    if (x0 < 0) x0 = 0;
+    if (x1 > (int)surf_w) x1 = (int)surf_w;
+    if (x0 >= x1) return;
     if (y0 < 0) {
         y0 = 0;
     }
@@ -529,25 +684,34 @@ void x12_bridge_damage_rows(int y0, int y1)
         return;
     }
     x12_arg d[4] = {
-        { .i64 = 0 },
+        { .i64 = x0 },
         { .i64 = y0 },
-        { .i64 = (int32_t)surf_w },
+        { .i64 = x1 - x0 },
         { .i64 = (uint32_t)(y1 - y0) },
     };
     x12c_call(session, "x12_surface", "damage", surf_id, d, 4);
 }
 
+void x12_bridge_damage_rows(int y0, int y1)
+{
+    x12_bridge_damage_rect(0, y0, (int)surf_w, y1);
+}
+
 // the publish: every marked row goes to the server in one frame and
 // the gate shuts until the server releases the buffer again
-void x12_bridge_commit(void)
+int x12_bridge_commit(void)
 {
     if (!x12_bridge_gate_open()) {
-        return;
+        return 0;
     }
     if (x12c_call(session, "x12_surface", "commit", surf_id, 0, 0) != 0) {
-        return;
+        return 0;
     }
     released = 0;
+    // Damage can arrive after the block handler flushed. Do not wait for
+    // another X request to publish this frame, even when the client idles.
+    if (x12c_flush(session) != 0) fprintf(stderr, "Xx12: commit flush failed\n");
+    return 1;
 }
 
 void x12_bridge_commit_rows(int y0, int y1)
@@ -641,6 +805,14 @@ x12_bridge_dmabuf_attach(int fd, uint32_t stride, uint64_t modifier,
     return dmabuf_slots++;
 }
 
+int
+x12_bridge_fence(int fd)
+{
+    x12_arg arg = { .i64 = 0 };
+    return x12c_callfd(session, "x12_surface", "set_commit_fence",
+                       surf_id, &arg, 1, 0, fd) == 0;
+}
+
 // parks a swap chain buffer on the surface without a commit, the pump
 // damage plus commit shows it as one atomic frame
 int
@@ -669,7 +841,7 @@ x12_bridge_dmabuf_show(int slot)
         return 0;
     }
     released = 0;
-    printf("X12-BRIDGE: screen dmabuf exported, scanout direct\n");
+    printf("X12-BRIDGE: screen dmabuf exported, awaiting compositor\n");
     fflush(stdout);
     return 1;
 }

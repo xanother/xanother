@@ -37,6 +37,7 @@
 #include "glamor_priv.h"
 #include "glamor_context.h"
 #include "glamor_glx_provider.h"
+#include "x12-glamor.h"
 
 int x12_glamor_active;
 
@@ -51,17 +52,15 @@ static char card_path[32];
 const char *
 x12_glamor_card(void)
 {
-    return card_fd >= 0 ? card_path : NULL;
+    return card_fd >= 0 && gbm_dev ? card_path : NULL;
 }
 static struct glamor_context glamor_ctx;
-static void *staging;
+static char *staging;
 static size_t staging_size;
 
 // the glx layer caches the current context outside egl, the pump must
 // keep that cache honest or the next indirect glx request lands on a
 // context we displaced
-extern void *lastGLContext;
-
 static void
 x12_glamor_bind_context(struct glamor_context *ctx)
 {
@@ -290,30 +289,31 @@ x12_glamor_pump(PixmapPtr pix, RegionPtr rgn, unsigned char *pool)
     ScreenPtr pScreen = pix->drawable.pScreen;
     int w = pScreen->width;
     int h = pScreen->height;
-    size_t need = (size_t)w * h * 4;
-
-    if (need > staging_size) {
-        free(staging);
-        staging = malloc(need);
-        staging_size = staging ? need : 0;
-        if (!staging) {
-            return 0;
-        }
-    }
     BoxPtr boxes = RegionRects(rgn);
     int n = RegionNumRects(rgn);
     for (int i = 0; i < n; i++) {
+        int x0 = boxes[i].x1 < 0 ? 0 : boxes[i].x1;
+        int x1 = boxes[i].x2 > w ? w : boxes[i].x2;
         int y0 = boxes[i].y1 < 0 ? 0 : boxes[i].y1;
         int y1 = boxes[i].y2 > h ? h : boxes[i].y2;
-        int rows = y1 - y0;
-        if (rows <= 0) {
+        int rows = y1 - y0, cols = x1 - x0;
+        if (rows <= 0 || cols <= 0) continue;
+        char *dst = (char *)pool + ((size_t)y0 * w + x0) * 4;
+        if (cols == w || rows == 1) {
+            (*pScreen->GetImage)(&pix->drawable, x0, y0, cols, rows, ZPixmap, ~0L, dst);
             continue;
         }
-        (*pScreen->GetImage) (&pix->drawable, 0, y0, w, rows, ZPixmap, ~0L, staging);
-        for (int k = 0; k < rows; k++) {
-            memcpy(pool + (size_t)(y0 + k) * w * 4,
-                   staging + (size_t)k * w * 4, (size_t)w * 4);
+        size_t pitch = (size_t)cols * 4;
+        size_t need = pitch * rows;
+        if (need > staging_size) {
+            char *next = realloc(staging, need);
+            if (!next) return 0;
+            staging = next;
+            staging_size = need;
         }
+        (*pScreen->GetImage)(&pix->drawable, x0, y0, cols, rows, ZPixmap, ~0L, staging);
+        for (int k = 0; k < rows; k++)
+            memcpy(dst + (size_t)k * w * 4, staging + (size_t)k * pitch, pitch);
     }
     return 1;
 
@@ -334,17 +334,30 @@ x12_glamor_close(void)
 #define X12_DMABUF_FOURCC_XR24 0x34325258u
 #define X12_DMABUF_FOURCC_AR24 0x34325241u
 
-// flushes the gl pipeline before a commit hands the screen buffer to
-// the scanout engine of another process, the dma buf reservations carry
-// implicit fences on the same device but the skeleton stays conservative
-void
-x12_glamor_finish(void)
+// The server waits on the sync_file without blocking the bridge.
+int
+x12_glamor_fence(void)
 {
-    if (!x12_glamor_active) {
-        return;
-    }
+    if (!x12_glamor_active) return -1;
     x12_glamor_make_current();
+    if (epoxy_has_egl_extension(egl_dpy, "EGL_ANDROID_native_fence_sync")) {
+        EGLSyncKHR sync = eglCreateSyncKHR(egl_dpy, EGL_SYNC_NATIVE_FENCE_ANDROID, NULL);
+        if (sync != EGL_NO_SYNC_KHR) {
+            glFlush();
+            int fd = eglDupNativeFenceFDANDROID(egl_dpy, sync);
+            eglDestroySyncKHR(egl_dpy, sync);
+            if (fd >= 0) return fd;
+        }
+    }
     glFinish();
+    return -1;
+}
+
+int
+x12_glamor_single_plane(uint32_t format, uint64_t modifier)
+{
+    return gbm_dev &&
+        gbm_device_get_format_modifier_plane_count(gbm_dev, format, modifier) == 1;
 }
 
 // the egl display the glamor context runs on, the dri3 glue needs it
@@ -358,9 +371,10 @@ x12_glamor_display(void)
 // exports any glamor texture pixmap as a linear dmabuf; a pixmap
 // without a gpu backing answers zero and the caller stays on the cpu
 // path
-int
-x12_glamor_export_pixmap(PixmapPtr pix, int *fd, uint32_t *stride,
-                         uint64_t *modifier, uint32_t *w, uint32_t *h)
+// A PRIME probe only imports a GEM handle, never interprets pixels.
+static int
+export_texture(PixmapPtr pix, int *fd, uint32_t *stride, uint64_t *modifier,
+               uint32_t *w, uint32_t *h, int probe)
 {
     if (!x12_glamor_active) {
         return 0;
@@ -401,7 +415,8 @@ x12_glamor_export_pixmap(PixmapPtr pix, int *fd, uint32_t *stride,
     EGLuint64KHR mod = 0;
     if (!export_query(egl_dpy, img, &fourcc, &n_planes, &mod) ||
         n_planes != 1 || (fourcc != (int) X12_DMABUF_FOURCC_XR24 &&
-                          fourcc != (int) X12_DMABUF_FOURCC_AR24)) {
+                          fourcc != (int) X12_DMABUF_FOURCC_AR24 &&
+                          !(probe && (uint32_t)fourcc == 0x34324241u))) {
         ErrorF("Xx12: dmabuf export query refused, fourcc=%d planes=%d\n",
                fourcc, n_planes);
         destroy_image(egl_dpy, img);
@@ -416,6 +431,12 @@ x12_glamor_export_pixmap(PixmapPtr pix, int *fd, uint32_t *stride,
         return 0;
     }
     destroy_image(egl_dpy, img);
+    if (offsets[0] || strides[0] <= 0) {
+        close(fds[0]);
+        return 0;
+    }
+    if (probe)
+        ErrorF("Xx12: PRIME probe exported fourcc=%08x\n", (unsigned)fourcc);
     // single plane, the server owns the descriptor from here on
     *fd = fds[0];
     *stride = (uint32_t) strides[0];
@@ -425,10 +446,14 @@ x12_glamor_export_pixmap(PixmapPtr pix, int *fd, uint32_t *stride,
     return 1;
 }
 
-// exports the screen backing texture as a linear dmabuf, the server
-// imports it as a scanout framebuffer and the pump stops copying rows.
-// returns 0 when the driver refuses the export, the cpu pump keeps the
-// session alive in that case
+int
+x12_glamor_export_pixmap(PixmapPtr pix, int *fd, uint32_t *stride,
+                         uint64_t *modifier, uint32_t *w, uint32_t *h)
+{
+    return export_texture(pix, fd, stride, modifier, w, h, 0);
+}
+
+// Only used for DRI3 render-node discovery, never for pixel transfer.
 int
 x12_glamor_export_screen(ScreenPtr pScreen, int *fd, uint32_t *stride,
                          uint64_t *modifier, uint32_t *w, uint32_t *h)
@@ -440,11 +465,11 @@ x12_glamor_export_screen(ScreenPtr pScreen, int *fd, uint32_t *stride,
     if (!pix) {
         return 0;
     }
-    return x12_glamor_export_pixmap(pix, fd, stride, modifier, w, h);
+    return export_texture(pix, fd, stride, modifier, w, h, 1);
 }
 
-// the dmabuf targets of the scanout: two dumb allocations on the render
-// node, imported as textures, exported back as the linear dmabufs the
+// the dmabuf targets of the scanout: two GBM allocations on the display
+// node, imported as textures, exported back as the dmabufs the
 // server page flips between. the pump always blits the screen into the
 // buffer the crtc is not scanning out, a partial blit lands on top of
 // the previous frame instead of on top of the live scanout
@@ -457,6 +482,9 @@ static struct {
     int w, h;
 } targets[X12_SCANOUT_TARGETS];
 static int targets_live;
+// Each back buffer must also receive damage from the intervening frame.
+static RegionRec previous_damage;
+static int history_valid, target_filled[X12_SCANOUT_TARGETS];
 static int target_cur;
 static GLuint screen_fbo;
 static GLuint screen_tex;
@@ -467,6 +495,9 @@ static GLuint screen_tex;
 void
 x12_glamor_target_destroy(void)
 {
+    if (history_valid) RegionUninit(&previous_damage);
+    history_valid = 0;
+    memset(target_filled, 0, sizeof target_filled);
     for (int i = 0; i < X12_SCANOUT_TARGETS; i++) {
         if (targets[i].image != EGL_NO_IMAGE_KHR) {
             eglDestroyImageKHR(egl_dpy, targets[i].image);
@@ -480,7 +511,7 @@ x12_glamor_target_destroy(void)
             glDeleteFramebuffers(1, &targets[i].fbo);
             targets[i].fbo = 0;
         }
-        if (targets[i].dmabuf_fd >= 0) {
+        if (i < targets_live && targets[i].dmabuf_fd >= 0) {
             close(targets[i].dmabuf_fd);
             targets[i].dmabuf_fd = -1;
         }
@@ -495,65 +526,47 @@ x12_glamor_target_destroy(void)
     screen_tex = 0;
 }
 
-// allocates a linear scanout buffer on the render node, imports it as
-// the blit target texture and hands the dmabuf to the caller for the
-// server import; zero on any refusal, the caller stays on the pump
+// Use the display GPU's own layout. The fd retains the storage after
+// gbm_bo_destroy; the EGL image and wire references keep it alive.
 int
 x12_glamor_target_create(ScreenPtr pScreen, uint32_t w, uint32_t h,
-                         int *fd, uint32_t *stride)
+                         int *fd, uint32_t *stride, uint64_t *modifier)
 {
-    if (!x12_glamor_active) {
+    (void)pScreen;
+    if (!x12_glamor_active || !gbm_dev || targets_live >= X12_SCANOUT_TARGETS)
         return 0;
-    }
-    if (targets_live == X12_SCANOUT_TARGETS) {
-        return 0;
-    }
     int slot = targets_live;
-    int node = x12_dri3_render_node();
-    if (node < 0) {
-        ErrorF("Xx12: dmabuf target, no render node shared with the "
-               "screen\n");
+    struct gbm_bo *bo = gbm_bo_create(gbm_dev, w, h, GBM_FORMAT_XRGB8888,
+                                       GBM_BO_USE_RENDERING | GBM_BO_USE_SCANOUT);
+    if (!bo) return 0;
+    uint64_t mod = gbm_bo_get_modifier(bo);
+    uint32_t pitch = gbm_bo_get_stride(bo);
+    int explicit_mod = epoxy_has_egl_extension(egl_dpy,
+        "EGL_EXT_image_dma_buf_import_modifiers");
+    if (gbm_bo_get_plane_count(bo) != 1 || gbm_bo_get_offset(bo, 0) != 0 ||
+        gbm_bo_get_format(bo) != GBM_FORMAT_XRGB8888 || pitch < w*4 ||
+        mod == 0x00ffffffffffffffULL || (mod && !explicit_mod)) {
+        gbm_bo_destroy(bo);
         return 0;
     }
-    // dumb allocations live on the primary node only, the render node
-    // denies every mode ioctl; the dmabuf keeps the memory alive after
-    // the primary fd closes
-    const char *card = drmGetPrimaryDeviceNameFromFd(node);
-    if (!card) {
-        return 0;
-    }
-    int cfd = open(card, O_RDWR | O_CLOEXEC);
-    free((void *)card);
-    if (cfd < 0) {
-        ErrorF("Xx12: dmabuf target, primary node refused\n");
-        return 0;
-    }
-    struct drm_mode_create_dumb cd = { .width = w, .height = h, .bpp = 32 };
-    if (drmIoctl(cfd, DRM_IOCTL_MODE_CREATE_DUMB, &cd) != 0) {
-        ErrorF("Xx12: dmabuf target, dumb alloc refused\n");
-        close(cfd);
-        return 0;
-    }
-    int dfd;
-    if (drmPrimeHandleToFD(cfd, cd.handle, DRM_CLOEXEC, &dfd) != 0) {
-        struct drm_mode_destroy_dumb dd = { .handle = cd.handle };
-        drmIoctl(cfd, DRM_IOCTL_MODE_DESTROY_DUMB, &dd);
-        close(cfd);
-        ErrorF("Xx12: dmabuf target, prime handle refused\n");
-        return 0;
-    }
-    close(cfd);
+    int dfd = gbm_bo_get_fd(bo);
+    gbm_bo_destroy(bo);
+    if (dfd < 0) return 0;
+    ErrorF("Xx12: GBM slot %d XR24 pitch=%u modifier=%016llx\n",
+           slot, pitch, (unsigned long long)mod);
     EGLint attrs[] = {
         EGL_WIDTH, (EGLint) w,
         EGL_HEIGHT, (EGLint) h,
         EGL_LINUX_DRM_FOURCC_EXT, (EGLint) 0x34325258u,
         EGL_DMA_BUF_PLANE0_FD_EXT, dfd,
         EGL_DMA_BUF_PLANE0_OFFSET_EXT, 0,
-        EGL_DMA_BUF_PLANE0_PITCH_EXT, (EGLint) cd.pitch,
-        EGL_DMA_BUF_PLANE0_MODIFIER_LO_EXT, 0,
-        EGL_DMA_BUF_PLANE0_MODIFIER_HI_EXT, 0,
+        EGL_DMA_BUF_PLANE0_PITCH_EXT, (EGLint) pitch,
+        EGL_DMA_BUF_PLANE0_MODIFIER_LO_EXT, (EGLint)(uint32_t)mod,
+        EGL_DMA_BUF_PLANE0_MODIFIER_HI_EXT, (EGLint)(mod >> 32),
         EGL_NONE,
     };
+    if (!epoxy_has_egl_extension(egl_dpy, "EGL_EXT_image_dma_buf_import_modifiers"))
+        attrs[12] = EGL_NONE;
     EGLImageKHR img = eglCreateImageKHR(egl_dpy, EGL_NO_CONTEXT,
                                         EGL_LINUX_DMA_BUF_EXT, NULL, attrs);
     if (img == EGL_NO_IMAGE_KHR) {
@@ -584,11 +597,22 @@ x12_glamor_target_create(ScreenPtr pScreen, uint32_t w, uint32_t h,
         close(dfd);
         return 0;
     }
+    // Slot zero may be displayed before the first shadow update.
+    glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+    GLboolean scissor = glIsEnabled(GL_SCISSOR_TEST);
+    glDisable(GL_SCISSOR_TEST);
+    const GLfloat black[4] = {0, 0, 0, 1};
+    glClearBufferfv(GL_COLOR, 0, black);
+    if (scissor) glEnable(GL_SCISSOR_TEST);
+    glFinish();
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
     // the wire travels with a duplicate, the original stays for the
     // target lifetime and dies with it
     int wire = dup(dfd);
     if (wire < 0) {
-        x12_glamor_target_destroy();
+        glDeleteTextures(1, &tex);
+        glDeleteFramebuffers(1, &fbo);
+        eglDestroyImageKHR(egl_dpy, img);
         close(dfd);
         return 0;
     }
@@ -600,7 +624,8 @@ x12_glamor_target_create(ScreenPtr pScreen, uint32_t w, uint32_t h,
     targets[slot].h = (int) h;
     targets_live++;
     *fd = wire;
-    *stride = cd.pitch;
+    *stride = pitch;
+    *modifier = mod;
     return 1;
 }
 
@@ -647,9 +672,22 @@ x12_glamor_target_blit(ScreenPtr pScreen, RegionPtr rgn)
     }
     glBindFramebuffer(GL_READ_FRAMEBUFFER, screen_fbo);
     glBindFramebuffer(GL_DRAW_FRAMEBUFFER, targets[target_cur].fbo);
-    int h = pix->drawable.height;
-    BoxPtr boxes = RegionRects(rgn);
-    int n = RegionNumRects(rgn);
+    RegionRec repair;
+    if (!history_valid) {
+        RegionInit(&previous_damage, NULL, 0);
+        history_valid = 1;
+    }
+    if (!target_filled[target_cur]) {
+        BoxRec full = {0, 0, pix->drawable.width, pix->drawable.height};
+        RegionInit(&repair, &full, 0);
+        target_filled[target_cur] = 1;
+    } else {
+        RegionInit(&repair, NULL, 0);
+        RegionUnion(&repair, rgn, &previous_damage);
+    }
+    RegionCopy(&previous_damage, rgn);
+    BoxPtr boxes = RegionRects(&repair);
+    int n = RegionNumRects(&repair);
     for (int i = 0; i < n; i++) {
         // glamor keeps pixmap row zero at gl row zero and the scanout
         // target reads its linear memory top down the same way, so the
@@ -661,6 +699,7 @@ x12_glamor_target_blit(ScreenPtr pScreen, RegionPtr rgn)
                           boxes[i].x2, boxes[i].y2,
                           GL_COLOR_BUFFER_BIT, GL_NEAREST);
     }
+    RegionUninit(&repair);
     glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
     glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
 }
@@ -678,21 +717,46 @@ x12_glamor_read_texture(PixmapPtr pix, int x, int y, int w, int h,
     if (!x12_glamor_active || !priv || !priv->fbo || priv->fbo->tex == 0) {
         return 0;
     }
+    if (priv->block_wcnt > 1 || priv->block_hcnt > 1) return 0;
     x12_glamor_make_current();
-    GLuint fbo = 0;
-    glGenFramebuffers(1, &fbo);
-    glBindFramebuffer(GL_FRAMEBUFFER, fbo);
-    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
-                           GL_TEXTURE_2D, priv->fbo->tex, 0);
-    GLenum st = glCheckFramebufferStatus(GL_FRAMEBUFFER);
-    if (st != GL_FRAMEBUFFER_COMPLETE) {
-        glBindFramebuffer(GL_FRAMEBUFFER, 0);
-        glDeleteFramebuffers(1, &fbo);
-        return 0;
+    GLint read_fb, draw_fb;
+    glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &read_fb);
+    glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &draw_fb);
+    if (!priv->fbo->fb) {
+        Bool ready = glamor_pixmap_ensure_fbo(pix, 0);
+        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, draw_fb);
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, read_fb);
+        if (!ready) return 0;
     }
+
+    GLint pack, align, row, skip_x, skip_y;
+    glGetIntegerv(GL_PIXEL_PACK_BUFFER_BINDING, &pack);
+    glGetIntegerv(GL_PACK_ALIGNMENT, &align);
+    glGetIntegerv(GL_PACK_ROW_LENGTH, &row);
+    glGetIntegerv(GL_PACK_SKIP_PIXELS, &skip_x);
+    glGetIntegerv(GL_PACK_SKIP_ROWS, &skip_y);
+
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, priv->fbo->fb);
+    glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+    glPixelStorei(GL_PACK_ALIGNMENT, 4);
+    glPixelStorei(GL_PACK_ROW_LENGTH, 0);
+    glPixelStorei(GL_PACK_SKIP_PIXELS, 0);
+    glPixelStorei(GL_PACK_SKIP_ROWS, 0);
     glReadPixels(x, y, w, h, GL_BGRA, GL_UNSIGNED_BYTE, out);
-    glBindFramebuffer(GL_FRAMEBUFFER, 0);
-    glDeleteFramebuffers(1, &fbo);
-    return 1;
+    int ok = glGetError() == GL_NO_ERROR;
+
+    glPixelStorei(GL_PACK_ALIGNMENT, align);
+    glPixelStorei(GL_PACK_ROW_LENGTH, row);
+    glPixelStorei(GL_PACK_SKIP_PIXELS, skip_x);
+    glPixelStorei(GL_PACK_SKIP_ROWS, skip_y);
+    glBindBuffer(GL_PIXEL_PACK_BUFFER, pack);
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, read_fb);
+    static int reported=0;
+    if (!reported || !ok) {
+        if (reported<4) ErrorF("X12 capture: GL read %dx%d at %d,%d %s\n",
+                               w,h,x,y,ok?"OK":"fallback");
+        if (reported<4) reported++;
+    }
+    return ok;
 }
 

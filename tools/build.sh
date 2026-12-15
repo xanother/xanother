@@ -6,8 +6,8 @@
 # builds the world into build/: the server, the c gates and the bridge
 # with the x12 ddx on top of the vendored xserver, codegen first.
 # warnings are errors, the gate is the gate. the bridge needs the meson
-# and ninja toolchain plus the xorg dependency set from bootstrap.sh,
-# a build without the bridge is no build at all
+# and ninja toolchain plus the Xorg dependencies in README.md,
+# --core-only builds the server and its tests without the bridge
 
 set -e
 cd "$(dirname "$0")/.."
@@ -29,8 +29,20 @@ LI_LIBS=
 if pkg-config --exists libinput 2>/dev/null; then
     LI_CFLAGS="$(pkg-config --cflags libinput) -DX12_HAVE_LIBINPUT"
     LI_LIBS=$(pkg-config --libs libinput)
+    if pkg-config --atleast-version=1.19 libinput; then
+        LI_CFLAGS="$LI_CFLAGS -DX12_HAVE_LIBINPUT_SCROLL_V120"
+    fi
 fi
 
+HOST_SRC=
+HOST_LIBS=
+if pkg-config --exists x11; then
+    HOST_SRC=src/backend/backend_x11.c
+    HOST_LIBS=$(pkg-config --libs x11)
+    gcc $CFLAGS $(pkg-config --cflags x11) -o build/x12-display-check tools/display-check.c $HOST_LIBS
+    gcc $CFLAGS $(pkg-config --cflags x11) -o build/x12-rescue tools/rescue.c $HOST_LIBS
+    SYS_CFLAGS="$SYS_CFLAGS -DX12_HAVE_X11 $(pkg-config --cflags x11)"
+fi
 gcc $CFLAGS $SYS_CFLAGS $LI_CFLAGS -o build/x12-server \
     src/server/main.c \
     src/core/conn.c \
@@ -51,17 +63,30 @@ gcc $CFLAGS $SYS_CFLAGS $LI_CFLAGS -o build/x12-server \
     src/render/cpu.c \
     src/render/gpu.c \
     src/backend/backend_headless.c src/backend/backend_kms.c \
-    src/backend/seat.c \
+    $HOST_SRC src/backend/seat.c \
     src/wire/x12_wire.c \
     build/gen/x12_tables.c \
     -lxkbcommon -ldl -ldrm -ludev -lsystemd -lssl -lcrypto -lz \
-    $LI_LIBS
+    $LI_LIBS $HOST_LIBS
+
+# Input and protocol tests.
+gcc $CFLAGS -ffunction-sections -fdata-sections -Wl,--gc-sections \
+    -o build/c_input_queue tests/c_input_queue.c
+gcc $CFLAGS -ffunction-sections -fdata-sections -Wl,--gc-sections \
+    -o build/c_input_file tests/c_input_file.c
+gcc $CFLAGS -ffunction-sections -fdata-sections -Wl,--gc-sections -o build/c_motion_queue \
+    tests/c_motion_queue.c src/core/conn.c src/wire/x12_net.c src/wire/x12_wire.c \
+    build/gen/x12_tables.c -lssl -lcrypto -lz
 
 gcc $CFLAGS -o build/c_roundtrip \
     tests/c_roundtrip.c \
     src/wire/x12_wire.c \
     build/gen/x12_tables.c
+gcc $CFLAGS $SYS_CFLAGS -ffunction-sections -fdata-sections -Wl,--gc-sections \
+    -o build/c_net_address tests/c_net_address.c src/wire/x12_net.c -lssl -lcrypto -lz
 
+# Rendering and display tests.
+gcc $CFLAGS -o build/c_cpu_scale tests/c_cpu_scale.c src/render/cpu.c
 # the gpu canvas contract: cpu and gpu blend paths must agree byte for
 # byte, the binary degrades to SKIP on a box without a gl stack
 gcc $CFLAGS $SYS_CFLAGS -o build/c_gpu_contract \
@@ -78,10 +103,28 @@ gcc $CFLAGS $SYS_CFLAGS -o build/c_gbm_present \
     src/render/gpu.c \
     -ldl -lm
 
+gcc $CFLAGS $SYS_CFLAGS -o build/c_gpu_surfaces tests/c_gpu_surfaces.c -ldl -lm
+
+gcc $CFLAGS $SYS_CFLAGS -o build/c_gpu_dmabuf tests/c_gpu_dmabuf.c src/render/cpu.c -ldl -lm
+gcc $CFLAGS $SYS_CFLAGS -ffunction-sections -fdata-sections -Wl,--gc-sections \
+    -o build/c_kms_present tests/c_kms_present.c -ldrm
+gcc $CFLAGS $SYS_CFLAGS -o build/c_compositor_damage tests/c_compositor_damage.c \
+    src/core/objects.c src/frame/windows.c src/frame/compositor.c \
+    src/render/cpu.c src/render/gpu.c -ldl -lm
+
+# A standalone server and renderer test build does not need Xorg.
+if [ "${1:-}" = --core-only ]; then
+    echo "core build ok"
+    exit 0
+fi
+
 # the bridge rides along: one build call produces the server and the
 # x12 ddx together
 if ! command -v meson >/dev/null 2>&1 || ! command -v ninja >/dev/null 2>&1; then
-    echo "build: the bridge needs meson and ninja, run bootstrap.sh first" >&2
+    for tool in meson ninja; do
+        command -v "$tool" >/dev/null 2>&1 || echo "Xx12: missing $tool" >&2
+    done
+    echo "Fedora: sudo dnf install meson ninja-build | Debian: sudo apt install meson ninja-build" >&2
     exit 1
 fi
 sh tools/bridge_build.sh

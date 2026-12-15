@@ -11,6 +11,7 @@
 // every host plugs in one of these
 
 #include <stdint.h>
+#include "output_control.h"
 
 struct x12_rect;
 
@@ -29,6 +30,7 @@ struct x12_out_info {
 // hotplug reports through the output poll
 #define X12_OUTPUT_ADDED 1
 #define X12_OUTPUT_REMOVED 2
+#define X12_OUTPUT_CHANGED 3
 
 struct x12_output_event {
     int kind;
@@ -38,13 +40,19 @@ struct x12_output_event {
 // one folded canvas frame handed over as a dma buffer: the gpu pair the
 // compositor folds into owns the buffer, the backend flips it straight
 // to the screen and the cpu pixels stay untouched
+#define X12_GPU_HEADS 8
 struct x12_gpu_frame {
+    // When non-null, one local-origin scanout per physical output slot.
+    const struct x12_gpu_frame *heads;
+    int32_t origin_x, origin_y;
+    int fence_fd; // borrowed until present_gpu returns, -1 if already complete
     int dmabuf_fd;
     uint32_t width;
     uint32_t height;
     uint32_t format;
     uint32_t stride;
     uint64_t modifier;
+    uint64_t generation;  // distinguishes reused fd numbers after resize
     int slot;  // the pair index the compositor folded the frame into
 };
 
@@ -75,7 +83,7 @@ struct x12_scanout_event {
 // composite presentation progress: the commit that carried the frame
 // reached the screen at ts, the pair slot is free for the next fold
 struct x12_present_event {
-    int slot;
+    int slot, out;
     uint64_t ts;
 };
 
@@ -89,14 +97,25 @@ struct x12_backend_ops {
     // outputs flip and which keep showing what they already have
     void (*present)(const uint32_t *fb, const struct x12_rect *rects,
                     int n_rects);
+    // Caller owns the render-node name. Wait before writing either shared BO.
+    char *(*render_node)(void);
+    int (*modifier_supported)(uint32_t format, uint64_t modifier);
+    int (*can_fence)(void);
+    // NULL pixels hide the hardware cursor. Zero requests software rendering.
+    int (*cursor)(int32_t x, int32_t y, uint32_t w, uint32_t h,
+                  const uint8_t *pixels, uint32_t stride, uint64_t serial);
+    int (*gpu_slot_ready)(int slot, uint64_t generation);
     // presents a gpu folded frame straight to the screen without a cpu
     // round trip, 1 when the frame went out and the cpu mirror can be
     // skipped, 0 when the caller must composite. may be NULL
     int (*present_gpu)(const struct x12_gpu_frame *frame,
                        const struct x12_rect *rects, int n_rects);
     // output slots and their geometry, out of range returns 0
+    int (*repaint_requested)(void);
     int (*output_count)(void);
     int (*output_info)(int out, struct x12_out_info *info);
+    uint32_t (*output_modes)(unsigned out, struct x12_monitor_mode *modes, uint32_t capacity);
+    int (*configure_output)(const struct x12_monitor_request *request);
     // variable refresh rate: capability probe and the toggle. both
     // refuse with -1 on hosts that cannot do it
     int (*output_vrr)(int out, uint32_t *min_millihz, uint32_t *max_millihz);
@@ -112,7 +131,10 @@ struct x12_backend_ops {
     // pops one composite presentation event, 1 = filled, 0 = nothing
     int (*present_poll)(struct x12_present_event *ev);
     // pumps host events, may present again on expose
+    int (*event_fd)(void);
     void (*pump)(void);
+    // Positive while a flip blocks reuse. Wake on event_fd or this timeout.
+    int (*frame_wait_ms)(void);
     // test bench hook: a host event line the input stand could not
     // parse as input, backends with runtime affordances (the headless
     // canvas and heads) consume them here; 1 = consumed

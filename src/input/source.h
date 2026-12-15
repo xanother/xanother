@@ -39,6 +39,8 @@ void x12_evdev_pump(const struct pollfd *pfds, int count);
 // when libinput-dev is present; without it the entry points compile to
 // a polite stub and --evdev stays the input path
 int x12_libinput_start(void);
+int x12_input_devices(void);
+void x12_input_active(int active);
 int x12_libinput_fill(struct pollfd *pfds, int max);
 void x12_libinput_pump(const struct pollfd *pfds, int count);
 void x12_libinput_stop(void);

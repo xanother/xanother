@@ -91,7 +91,6 @@ static void push_motion(void) {
     }
     px += rel_x;
     py += rel_y;
-    rel_x = rel_y = 0;
     uint32_t w, h;
     x12_windows_output(&w, &h);
     if (px < 0) {
@@ -111,6 +110,10 @@ static void push_motion(void) {
     e.kind = IN_MOTION;
     e.x = px;
     e.y = py;
+    e.dx = x12_delta_fixed(rel_x);
+    e.dy = x12_delta_fixed(rel_y);
+    e.relative = 1;
+    rel_x = rel_y = 0;
     x12_input_push(&e);
 }
 

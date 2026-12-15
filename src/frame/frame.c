@@ -4,6 +4,7 @@
 #include "frame.h"
 
 #include <poll.h>
+#include <errno.h>
 #include <unistd.h>
 
 #include "output.h"
@@ -102,6 +103,8 @@ static int retire_current(struct x12_conn *c, struct x12_surface_state *s) {
     }
     struct x12_retire *e = &s->retire[s->n_retire++];
     e->buffer_id = s->current.object;
+    e->gpu_read = s->gpu_read;
+    s->gpu_read = 0;
     e->fence = s->fence;
     s->fence = -1;
     e->n_cbs = s->n_current_cbs;
@@ -132,6 +135,9 @@ int x12_frame_commit(struct x12_conn *c, uint32_t surface_id,
             return -1;
         }
     }
+    // A client can rewrite the same backing storage on any commit.
+    static uint64_t serial;
+    s->content_serial = ++serial;
     s->has_frame = 1;
     // the buffer slot is sticky: a commit re-applies it, only
     // set_buffer(null) empties it and the next commit unmaps. a bare
@@ -254,7 +260,12 @@ static void drain_force(struct x12_conn *c, struct x12_surface_state *s,
     // every entry leaves at once, fences do not get to hold the queue
     for (uint8_t i = 0; i < s->n_retire; i++) {
         struct x12_retire *e = &s->retire[i];
-        if (e->buffer_id) {
+        // Only wait on our own GPU work during teardown, never a client fd.
+        if (e->gpu_read && e->fence >= 0) {
+            struct pollfd p = {.fd = e->fence, .events = POLLIN};
+            while (poll(&p, 1, -1) < 0 && errno == EINTR) {}
+        }
+        if (e->buffer_id && !e->stolen) {
             emit_release(c, e->buffer_id);
         }
         retire_free_cbs(c, e, silent);

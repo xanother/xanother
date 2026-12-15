@@ -493,9 +493,8 @@ int x12_handle_surface(struct x12_conn *c, uint32_t object,
             }
         }
         x12_objects_free(&c->objects, object);
-        if (view >= 0) {
-          x12_comp_full_damage();
-        }
+        // the pixels it showed are gone, the area needs a repaint
+        if (view >= 0) x12_comp_full_damage();
         return 0;
     }
     if (strcmp(msg->name, "set_buffer") == 0) {
@@ -509,6 +508,10 @@ int x12_handle_surface(struct x12_conn *c, uint32_t object,
         return 0;
     }
     if (strcmp(msg->name, "set_scale") == 0) {
+        if (args[0].i64 <= 0 || args[0].i64 > 8 * 256) {
+            x12_conn_error(c, X12_ERROR_CODE_BAD_VALUE, object);
+            return 0;
+        }
         s->pending_scale = (uint32_t)args[0].i64;
         return 0;
     }
@@ -1093,12 +1096,16 @@ int x12_handle_seat(struct x12_conn *c, uint32_t object,
 
 int x12_handle_pointer(struct x12_conn *c, uint32_t object,
                        const x12_msg_desc *msg, const x12_arg *args) {
+    if (strcmp(msg->name, "enable_relative_motion") == 0) {
+        c->pointer_relative_motion = 1;
+        return 0;
+    }
     if (strcmp(msg->name, "set_cursor") == 0) {
         uint32_t surf = (uint32_t)args[1].u64;
         if (surf == 0) {
             // a null surface hides the sprite
             c->cursor_surface_id = 0;
-            x12_windows_force_dirty();
+            // The compositor tracks old and new cursor bounds.
             return 0;
         }
         struct x12_object *o = x12_objects_get(&c->objects, surf);
@@ -1115,12 +1122,13 @@ int x12_handle_pointer(struct x12_conn *c, uint32_t object,
         c->cursor_surface_id = surf;
         c->cursor_hot_x = (int32_t)args[2].i64;
         c->cursor_hot_y = (int32_t)args[3].i64;
-        x12_windows_force_dirty();
+        // Hardware cursor changes need no primary plane repaint.
         return 0;
     }
     if (strcmp(msg->name, "release") == 0) {
         if (c->pointer_id == object) {
             c->pointer_id = 0;
+            c->pointer_relative_motion = 0;
         }
         x12_objects_free(&c->objects, object);
         return 0;

@@ -7,6 +7,7 @@
 #define X12_BRIDGE_CLIENT_H
 
 #include <stdint.h>
+#include "output_control.h"
 
 // connects to the X12 server socket and waits for the welcome event;
 // the libx12 connect already sends hello, nonzero on success
@@ -56,15 +57,19 @@ const struct x12_bridge_out *x12_bridge_out_at(uint32_t index);
 // bumps whenever a head came or went, the RandR layer reissues the
 // connection state on the change
 uint32_t x12_bridge_outs_generation(void);
+int x12_bridge_output_control(void);
+uint32_t x12_bridge_list_modes(unsigned index, struct x12_monitor_mode *modes);
+int x12_bridge_configure_output(unsigned index, int x, int y, struct x12_monitor_mode mode);
 
 // one scanout cycle of the session landed, the DDX present layer
 // completes its parked vblank requests against the timestamp
-void x12_present_flip_seen(uint64_t ts_ns, int is_flip);
+void x12_present_flip_seen(int head, uint64_t ts_ns, int is_flip);
 
 // pushes the dirty row strip [y0, y1) to the server: damage plus
 // commit, the caller copies the rows into the pool first
+void x12_bridge_damage_rect(int x0, int y0, int x1, int y1);
 void x12_bridge_damage_rows(int y0, int y1);
-void x12_bridge_commit(void);
+int x12_bridge_commit(void);
 void x12_bridge_commit_rows(int y0, int y1);
 
 // pending configure from the server, nonzero when one was offered;
@@ -81,6 +86,8 @@ int x12_bridge_fd(void);
 // seat event forwarders, called from the session handler, landed in
 // dix by the ddx input glue
 void x12_bridge_input_motion(int32_t x, int32_t y);
+void x12_bridge_input_enter(int32_t x, int32_t y);
+void x12_bridge_input_relative_motion(int32_t x, int32_t y, double dx, double dy);
 void x12_bridge_input_button(uint32_t button, int pressed);
 void x12_bridge_input_axis(int32_t kind, int32_t value);
 void x12_bridge_input_key(uint32_t code, int pressed);
@@ -108,6 +115,9 @@ int x12_bridge_commit_queued(void);
 // and show commits it for real, reset retires the chain on a re-export
 int x12_bridge_dmabuf_attach(int fd, uint32_t stride, uint64_t modifier,
                              uint32_t w, uint32_t h);
+int x12_bridge_cursor_init(void);
+void x12_bridge_cursor(const uint32_t *pixels, int hot_x, int hot_y);
+int x12_bridge_fence(int fd);
 int x12_bridge_dmabuf_pin(int slot);
 int x12_bridge_dmabuf_show(int slot);
 void x12_bridge_dmabuf_reset(void);

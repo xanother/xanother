@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=X12 Run Linux File
+Name[ru]=X12 — Запустить Linux-файл
+Exec=/usr/local/libexec/xanother-x12/x12-run
+TryExec=zenity
+Icon=application-x-executable
+Categories=Utility;
+Terminal=true

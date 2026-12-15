@@ -29,6 +29,13 @@ static void pattern_argb(uint8_t *px, uint32_t w, uint32_t h) {
     }
 }
 
+// Only exercise GBM/EGL here. KMS validates IN_FORMATS on the active card.
+static int probe_layout(uint32_t format, uint64_t modifier) {
+    (void)format;
+    (void)modifier;
+    return 1;
+}
+
 int main(int argc, char **argv) {
     const char *node = argc > 1 ? argv[1] : "/dev/dri/renderD128";
     if (access(node, R_OK | W_OK) != 0) {
@@ -85,7 +92,13 @@ int main(int argc, char **argv) {
 
     int fds[2];
     uint32_t strides[2];
-    if (!x12_gpu_present_setup(W, H, fds, strides)) {
+    int linear = argc == 3 && !strcmp(argv[2], "--linear");
+    if (argc > 2 && !linear) {
+        fprintf(stderr, "usage: c_gbm_present [render-node [--linear]]\n");
+        return 2;
+    }
+    puts("GBM/EGL only. Monitor and KMS planes are not tested.");
+    if (!x12_gpu_setup_checked(W, H, fds, strides, linear ? NULL : probe_layout)) {
         printf("gbm present: FAIL (no scanout bos on %s)\n", node);
         return 1;
     }
@@ -111,6 +124,22 @@ int main(int argc, char **argv) {
                 printf("gbm present: FAIL (bo %d row %u on %s)\n", b, y, node);
                 bad = 1;
             }
+        }
+        uint32_t format = x12_gpu_present_format(b);
+        if (!bad && (format == X12_FORMAT_XRGB8888 || format == X12_FORMAT_ARGB8888)) {
+            struct x12_bufref client = {0, W, H, strides[b], format, NULL,
+                                        fds[b], x12_gpu_present_modifier(b)};
+            struct x12_view view = {0, 0, W, H};
+            uint32_t texture = x12_gpu_import(&client);
+            x12_gpu_fill(&full, 1);
+            if (!texture || !x12_gpu_draw_source(&view, &client, 256, &full, 1, 0, texture))
+                bad = 1;
+            x12_gpu_drop_import(texture);
+            x12_gpu_readback(bo_fb, W*4);
+            if (memcmp(bo_fb, cpu_fb, (size_t)W*H*4)) bad = 1;
+            printf("client DMA-BUF reimport: %s (slot %d)\n", bad ? "FAIL" : "PASS", b);
+        } else if (!bad) {
+            puts("client DMA-BUF reimport: SKIP (output format outside client protocol)");
         }
     }
     for (int b = 0; b < 2; b++) {

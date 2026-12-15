@@ -100,6 +100,12 @@ def run_session(grants):
            "X12_BRIDGE_SOCKET": str(SOCK),
            "X12_BRIDGE_WIDTH": str(W),
            "X12_BRIDGE_HEIGHT": str(H)}
+    # keep loader paths: the bridge dlopens libEGL/libGL through epoxy,
+    # a self-built host prefix puts those outside the default search
+    for key in ("LD_LIBRARY_PATH", "PATH"):
+        if os.environ.get(key):
+            env[key] = os.environ[key] + (":" + env[key] if key == "PATH" else "")
+    env["X12_BRIDGE_GLAMOR"] = "0"
     if grants:
         env["X12_BRIDGE_GRANTS"] = grants
     try:

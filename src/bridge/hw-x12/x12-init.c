@@ -19,9 +19,11 @@
 #include "scrnintstr.h"
 #include "servermd.h"
 #include "fb.h"
+#include "gcstruct.h"
 #include "mi.h"
 #include "micmap.h"
 #include "mipointer.h"
+#include "cursorstr.h"
 #include "miline.h"
 #include "globals.h"
 #include "regionstr.h"
@@ -59,6 +61,8 @@ static ScreenPtr bridge_screen;
 // an explicit env geometry owns the session size, the mode driven
 // auto resize must not override the operator's choice
 static int geometry_fixed;
+static int kms_layout;
+static Bool cursor_delegated;
 
 // dix signatures for the main loop hooks, kept forward declared for
 // the close path which unregisters them
@@ -94,36 +98,21 @@ x12GetImageRoot(DrawablePtr pDraw, int x, int y, int w, int h,
         }
         pix = pScreen->GetScreenPixmap(pScreen);
     }
-    if (w <= 0 || h <= 0 ||
-        (uint32_t)(x + w) > (uint32_t) pScreen->width ||
-        (uint32_t)(y + h) > (uint32_t) pScreen->height) {
-        return 0;
-    }
-    // the wrapper only runs when the direct scanout mode holds, the
-    // classic pump keeps the mi readback working otherwise
-    if (!x12_bridge_dmabuf_active()) {
-        return 0;
-    }
-    unsigned char *rows = malloc((size_t) w * h * 4);
-    if (!rows) {
-        return 0;
-    }
-    if (!x12_glamor_read_texture(pix, x, y, w, h, rows)) {
-        free(rows);
-        return 0;
-    }
-    unsigned char *d = (unsigned char *) dptrs;
-    for (int r = 0; r < h; r++) {
-        unsigned char *row = rows + (size_t) r * w * 4;
-        for (int c = 0; c < w; c++) {
-            unsigned char *px = row + (size_t) c * 4;
-            px[0] &= planeMask & 0xff;
-            px[1] &= (planeMask >> 8) & 0xff;
-            px[2] &= (planeMask >> 16) & 0xff;
+    if (!x12_glamor_active || !pix || pDraw->depth != 24 ||
+        pDraw->bitsPerPixel != 32 || x < 0 || y < 0 || w <= 0 || h <= 0 ||
+        w > pScreen->width-x || h > pScreen->height-y ||
+        PixmapBytePad(w,24) != w*4) return 0;
+
+    // XSHM supplies its own destination. Full RGB capture needs no staging copy.
+    unsigned char *dst = (unsigned char *)dptrs;
+    if (!x12_glamor_read_texture(pix,x,y,w,h,dst)) return 0;
+    if ((planeMask & 0xfffffful) != 0xfffffful) {
+        for (size_t i=0; i<(size_t)w*h; i++) {
+            dst[4*i] &= planeMask;
+            dst[4*i+1] &= planeMask >> 8;
+            dst[4*i+2] &= planeMask >> 16;
         }
-        memcpy(d + (size_t) r * PixmapBytePad(w, 24), row, (size_t) w * 4);
     }
-    free(rows);
     return 1;
 }
 
@@ -164,41 +153,78 @@ x12RRUpdateConnections(void)
 // the new backing against it
 static uint32_t dmabuf_w, dmabuf_h;
 
-// rebuilds the modes for the current session geometry, every monitor
-// of the session gets its own mode and position so xrandr reads the
-// real layout; the xrandr clients see a resolution change as a fresh
-// mode on the same outputs
+static RRModePtr
+x12RRMode(struct x12_monitor_mode m)
+{
+    if (!m.width || !m.height) return NULL;
+    char name[32];
+    snprintf(name, sizeof name, "%ux%u", m.width, m.height);
+    uint64_t clock = ((uint64_t)m.width * m.height * m.refresh_millihz + 500) / 1000;
+    xRRModeInfo info = {
+        .width = m.width, .height = m.height, .hTotal = m.width, .vTotal = m.height,
+        .dotClock = clock <= UINT32_MAX ? (CARD32)clock : 0, .nameLength = strlen(name)
+    };
+    return RRModeGet(&info, name);
+}
+
+static struct x12_monitor_mode
+x12ModeFromRandR(RRModePtr mode)
+{
+    if (!mode) return (struct x12_monitor_mode){0};
+    const xRRModeInfo *m = &mode->mode;
+    uint64_t pixels = (uint64_t)m->hTotal * m->vTotal;
+    uint32_t rate = pixels ? ((uint64_t)m->dotClock * 1000 + pixels / 2) / pixels : 0;
+    return (struct x12_monitor_mode){m->width, m->height, rate};
+}
+
 static void
 x12RRRefreshMode(ScreenPtr pScreen, int w, int h)
 {
-    (void)w;
-    (void)h;
-    if (x12_rr_nouts <= 0) {
-        return;
-    }
+    (void)pScreen;
     int dpix = monitorResolution ? monitorResolution : 100;
+    uint32_t max_w, max_h;
+    x12_bridge_max_size(&max_w, &max_h);
     for (int o = 0; o < x12_rr_nouts; o++) {
         const struct x12_bridge_out *out = x12_bridge_out_at(o);
-        if (!out || !out->have_mode || !x12_rr_crtc[o] || !x12_rr_output[o]) {
+        if (!out || !x12_rr_crtc[o] || !x12_rr_output[o]) {
             continue;
         }
-        char name[64];
-        snprintf(name, sizeof name, "%ux%u", out->mode_w, out->mode_h);
-        xRRModeInfo modeInfo;
-        memset(&modeInfo, 0, sizeof modeInfo);
-        modeInfo.width = out->mode_w;
-        modeInfo.height = out->mode_h;
-        modeInfo.nameLength = strlen(name);
-        RRModePtr mode = RRModeGet(&modeInfo, name);
-        if (!mode) {
+        if (!out->live) {
+            RRCrtcNotify(x12_rr_crtc[o], NULL, out->org_x, out->org_y,
+                         RR_Rotate_0, NULL, 0, NULL);
             continue;
         }
-        RROutputSetModes(x12_rr_output[o], &mode, 1, 0);
-        RRCrtcNotify(x12_rr_crtc[o], mode, out->org_x, out->org_y,
-                     RR_Rotate_0, NULL, 1, &x12_rr_output[o]);
-        RROutputSetPhysicalSize(x12_rr_output[o],
-                                (out->mode_w * 25.4) / dpix,
-                                (out->mode_h * 25.4) / dpix);
+        if (!out->have_mode) continue;
+        struct x12_monitor_mode current = {out->mode_w, out->mode_h, out->refresh_millihz};
+        RRModePtr active = x12RRMode(current);
+        RRModePtr modes[X12_MONITOR_MODES + 1];
+        int n = 0;
+        if (active) modes[n++] = active;
+        if (kms_layout && x12_bridge_output_control()) {
+            struct x12_monitor_mode available[X12_MONITOR_MODES];
+            uint32_t count = x12_bridge_list_modes(o, available);
+            for (uint32_t i = 0; i < count; i++) {
+                struct x12_monitor_mode m = available[i];
+                if (m.width > max_w || m.height > max_h ||
+                    (m.width == current.width && m.height == current.height &&
+                     m.refresh_millihz == current.refresh_millihz)) continue;
+                RRModePtr mode = x12RRMode(m);
+                if (mode) modes[n++] = mode;
+            }
+        }
+        if (!RROutputSetModes(x12_rr_output[o], modes, n, n ? 1 : 0)) {
+            for (int i = 0; i < n; i++) RRModeDestroy(modes[i]);
+            continue;
+        }
+        RRCrtcNotify(x12_rr_crtc[o], active, out->org_x, out->org_y,
+                     RR_Rotate_0, NULL, active ? 1 : 0, active ? &x12_rr_output[o] : NULL);
+        if (kms_layout)
+            ErrorF("Xx12: RandR %s %ux%u at %u mHz origin=%d,%d root=%dx%d\n",
+                   out->name, out->mode_w, out->mode_h, out->refresh_millihz,
+                   out->org_x, out->org_y, w, h);
+        if (active && !x12_rr_output[o]->mmWidth)
+            RROutputSetPhysicalSize(x12_rr_output[o], (out->mode_w * 25.4) / dpix,
+                                    (out->mode_h * 25.4) / dpix);
     }
 }
 
@@ -208,6 +234,25 @@ x12RRCrtcSet(ScreenPtr pScreen, RRCrtcPtr crtc, RRModePtr mode, int x,
              RROutputPtr *outputs)
 {
     (void)pScreen;
+    if (kms_layout) {
+        for (int i=0; i<x12_rr_nouts; i++) {
+            if (crtc != x12_rr_crtc[i]) continue;
+            const struct x12_bridge_out *o = x12_bridge_out_at(i);
+            if (!o || !o->live) return !mode && !numOutputs;
+            if (rotation != RR_Rotate_0 ||
+                (mode && (numOutputs != 1 || !outputs || outputs[0] != x12_rr_output[i])) ||
+                (!mode && numOutputs)) return FALSE;
+            struct x12_monitor_mode requested = x12ModeFromRandR(mode);
+            if (requested.width == o->mode_w && requested.height == o->mode_h &&
+                requested.refresh_millihz == o->refresh_millihz &&
+                x == o->org_x && y == o->org_y)
+                return RRCrtcNotify(crtc, mode, x, y, rotation, NULL, numOutputs, outputs);
+            if (!x12_isolate_display_control() || !x12_bridge_configure_output(i, x, y, requested))
+                return FALSE;
+            return RRCrtcNotify(crtc, mode, x, y, rotation, NULL, numOutputs, outputs);
+        }
+        return FALSE;
+    }
     // the bridge owns the geometry, client mode requests land in the
     // notification and nothing else; the session follows the output
     return RRCrtcNotify(crtc, mode, x, y, rotation, NULL, numOutputs,
@@ -238,29 +283,44 @@ x12RROutputValidateMode(ScreenPtr pScreen, RROutputPtr output,
 // frame is a real cycle too
 #define X12_PRESENT_QUEUE 64
 struct x12_present_wait {
-    uint64_t event_id;
+    uint64_t event_id, target;
+    int head;
     OsTimerPtr timer;
 };
 static present_screen_info_rec x12_present_info;
-static uint64_t x12_present_ust;
-static uint64_t x12_present_msc;
-static struct x12_present_wait x12_present_pending[X12_PRESENT_QUEUE];
-static int x12_present_np;
+static struct x12_present_wait waits[X12_PRESENT_QUEUE];
+struct head_clock { uint64_t ust, msc; };
+static struct head_clock clocks[X12_RR_MAX_OUTS];
 
-// the refresh period of the first live output, the park delay of the
-// fallback timer; an unknown rate falls back to 60 hz
 static int
-x12_present_interval_ms(void)
+present_head(RRCrtcPtr crtc)
 {
-    uint32_t nouts = x12_bridge_out_count();
-    for (uint32_t o = 0; o < nouts; o++) {
-        const struct x12_bridge_out *out = x12_bridge_out_at(o);
-        if (out && out->have_mode && out->refresh_millihz) {
-            int ms = (int)(1000000u / out->refresh_millihz);
-            return ms < 1 ? 1 : (ms > 1000 ? 1000 : ms);
-        }
-    }
-    return 16;
+    for (int i=0; i<x12_rr_nouts; i++)
+        if (x12_rr_crtc[i] == crtc) return i;
+    return 0;
+}
+
+static uint64_t
+period_us(int head)
+{
+    const struct x12_bridge_out *o = x12_bridge_out_at(head);
+    uint64_t rate = o && o->live && o->have_mode && o->refresh_millihz
+        ? o->refresh_millihz : 60000;
+    uint64_t us = (1000000000ULL + rate/2) / rate;
+    return us < 1000 ? 1000 : us > 1000000 ? 1000000 : us;
+}
+
+// Count elapsed idle cycles without accumulating millisecond timer rounding.
+static void
+advance_clock(int head, uint64_t now)
+{
+    struct head_clock *c = &clocks[head];
+    if (!c->ust) c->ust = now;
+    if (now <= c->ust) return;
+    uint64_t period = period_us(head);
+    uint64_t ticks = (now - c->ust) / period;
+    c->ust += ticks * period;
+    c->msc += ticks;
 }
 
 static RRCrtcPtr
@@ -285,135 +345,101 @@ x12PresentGetCrtc(WindowPtr window)
 static int
 x12PresentGetUstMsc(RRCrtcPtr crtc, uint64_t *ust, uint64_t *msc)
 {
-    (void)crtc;
-    // before the first flip the ust is unknown, the wall clock is the
-    // honest answer and msc zero marks the session as not yet scanned
-    *ust = x12_present_ust ? x12_present_ust : GetTimeInMicros();
-    *msc = x12_present_msc;
+    int h = present_head(crtc);
+    advance_clock(h,GetTimeInMicros());
+    *ust = clocks[h].ust;
+    *msc = clocks[h].msc;
     return Success;
 }
 
-static void x12_present_complete_all(uint64_t ust, uint64_t msc,
-                                     OsTimerPtr firing);
+static void
+complete_head(int h)
+{
+    // Detach the entire batch before notifying. A callback may queue again.
+    uint64_t ready[X12_PRESENT_QUEUE];
+    int n = 0;
+    struct head_clock c = clocks[h];
+    for (int i=0; i<X12_PRESENT_QUEUE; i++) {
+        struct x12_present_wait *w = &waits[i];
+        if (!w->timer || w->head != h || w->target > c.msc) continue;
+        TimerFree(w->timer);
+        w->timer = NULL;
+        ready[n++] = w->event_id;
+    }
+    for (int i=0; i<n; i++) present_event_notify(ready[i],c.ust,c.msc);
+}
 
-// a refresh period passed without a session flip: the display kept
-// scanning out the last frame, msc follows the refresh count and the
-// parked requests complete with the wall clock
+static CARD32
+next_timeout(int h, uint64_t now)
+{
+    uint64_t next = clocks[h].ust + period_us(h);
+    return next > now ? (CARD32)((next-now+999)/1000) : 1;
+}
+
 static CARD32
 x12PresentTimer(OsTimerPtr timer, CARD32 now, void *arg)
 {
     (void)now;
-    (void)arg;
-    // returning zero only unlinks the timer, it stays allocated; the
-    // completion below frees it along with its pending entry
-    x12_present_complete_all(GetTimeInMicros(), x12_present_msc + 1,
-                             timer);
+    struct x12_present_wait *w = arg;
+    int h = w->head;
+    uint64_t t = GetTimeInMicros();
+    advance_clock(h,t);
+    if (w->target > clocks[h].msc) return next_timeout(h,t);
+    // Xorg has unlinked this timer. Free it before any neighbour.
+    TimerFree(timer);
+    w->timer = NULL;
+    uint64_t id = w->event_id;
+    struct head_clock c = clocks[h];
+    complete_head(h);
+    present_event_notify(id,c.ust,c.msc);
     return 0;
-}
-
-static void
-x12_present_complete_all(uint64_t ust, uint64_t msc, OsTimerPtr firing)
-{
-    x12_present_msc = msc;
-    x12_present_ust = ust;
-    // the firing timer is unlinked already but its list links still
-    // point at live neighbours: it dies first and that del is an exact
-    // no-op. freeing a neighbour first would leave its stale links
-    // walking into freed nodes
-    for (int i = 0; i < x12_present_np; i++) {
-        if (firing && x12_present_pending[i].timer == firing) {
-            TimerFree(firing);
-            firing = NULL;
-            x12_present_pending[i].timer = NULL;
-        }
-    }
-    for (int i = 0; i < x12_present_np; i++) {
-        if (x12_present_pending[i].timer) {
-            TimerCancel(x12_present_pending[i].timer);
-            TimerFree(x12_present_pending[i].timer);
-        }
-        present_event_notify(x12_present_pending[i].event_id, ust, msc);
-    }
-    x12_present_np = 0;
 }
 
 static Bool
 x12PresentQueueVblank(RRCrtcPtr crtc, uint64_t event_id, uint64_t msc)
 {
-    (void)crtc;
-    (void)msc;
-    // the request completes at the next session flip or at the next
-    // refresh, whichever lands first; the callers compare against
-    // Success, not TRUE
-    if (x12_present_np >= X12_PRESENT_QUEUE) {
-        return BadAlloc;
+    int h = present_head(crtc);
+    uint64_t now = GetTimeInMicros();
+    advance_clock(h,now);
+    for (int i=0; i<X12_PRESENT_QUEUE; i++) {
+        struct x12_present_wait *w = &waits[i];
+        if (w->timer) continue;
+        w->event_id = event_id;
+        w->head = h;
+        w->target = msc;
+        w->timer = TimerSet(NULL,0,next_timeout(h,now),x12PresentTimer,w);
+        return w->timer ? Success : BadAlloc;
     }
-    struct x12_present_wait *w = &x12_present_pending[x12_present_np++];
-    w->event_id = event_id;
-    w->timer = TimerSet(NULL, 0, x12_present_interval_ms(),
-                        x12PresentTimer, &w->event_id);
-    return Success;
+    return BadAlloc;
 }
 
 static void
 x12PresentAbortVblank(RRCrtcPtr crtc, uint64_t event_id, uint64_t msc)
 {
-    (void)crtc;
     (void)msc;
-    for (int i = 0; i < x12_present_np; i++) {
-        if (x12_present_pending[i].event_id != event_id) {
-            continue;
+    for (int i=0; i<X12_PRESENT_QUEUE; i++) {
+        struct x12_present_wait *w = &waits[i];
+        if (w->timer && w->head == present_head(crtc) && w->event_id == event_id) {
+            TimerFree(w->timer);
+            w->timer = NULL;
+            return;
         }
-        if (x12_present_pending[i].timer) {
-            TimerCancel(x12_present_pending[i].timer);
-            TimerFree(x12_present_pending[i].timer);
-        }
-        x12_present_pending[i] = x12_present_pending[--x12_present_np];
-        break;
     }
 }
 
-static void x12_pump_pixmap(ScreenPtr pScreen, PixmapPtr pix, RegionPtr rgn);
-
-static void
-x12PresentFlush(WindowPtr window)
-{
-    // the present copy landed in the window pixmap; the screen pixmap
-    // only catches up through the window repaint, which pixmap damage
-    // alone never triggers, so a fullscreen frame would never reach
-    // the server without an explicit pump from here
-    ScreenPtr pScreen = window->drawable.pScreen;
-    // a windowed frame repaints through the exposure path on its own;
-    // only a fullscreen window needs the explicit pump, and it reads
-    // the window pixmap directly so the screen copy never happens
-    if (window->drawable.width != pScreen->width ||
-        window->drawable.height != pScreen->height) {
-        return;
-    }
-    if (!x12_bridge_gate_open()) {
-        return;
-    }
-    RegionRec region;
-    RegionInit(&region, NullBox, 0);
-    RegionCopy(&region, &window->clipList);
-    x12_pump_pixmap(pScreen, pScreen->GetWindowPixmap(window), &region);
-    RegionUninit(&region);
-}
-
-// one flip cycle of the session landed: parked requests complete with
-// the scanout timestamp, a copy kind only stamps the moment
+// Copy feedback is not a vblank. Several surface tokens can share a flip.
 void
-x12_present_flip_seen(uint64_t ts_ns, int is_flip)
+x12_present_flip_seen(int head, uint64_t ts_ns, int is_flip)
 {
-    if (is_flip && x12_present_np > 0) {
-        x12_present_complete_all(ts_ns / 1000, x12_present_msc + 1,
-                                 NULL);
-        return;
-    }
-    if (is_flip) {
-        x12_present_msc++;
-    }
-    x12_present_ust = ts_ns / 1000;
+    if (!is_flip || head < 0 || head >= x12_rr_nouts) return;
+    uint64_t t = ts_ns/1000;
+    struct head_clock *c = &clocks[head];
+    if (t <= c->ust || t > GetTimeInMicros()+period_us(head)) return;
+    uint64_t p = period_us(head);
+    uint64_t ticks = c->ust ? (t-c->ust+p/2)/p : 1;
+    c->msc += ticks;
+    c->ust = t;
+    complete_head(head);
 }
 
 static void
@@ -424,7 +450,6 @@ x12PresentInit(ScreenPtr pScreen)
     x12_present_info.get_ust_msc = x12PresentGetUstMsc;
     x12_present_info.queue_vblank = x12PresentQueueVblank;
     x12_present_info.abort_vblank = x12PresentAbortVblank;
-    x12_present_info.flush = x12PresentFlush;
     present_screen_init(pScreen, &x12_present_info);
 }
 
@@ -466,6 +491,7 @@ x12RandRInit(ScreenPtr pScreen)
         }
     }
     x12_rr_nouts = (int)nouts;
+    if (kms_layout) pScrPriv->primaryOutput = x12_rr_output[0];
     x12_rr_outs_gen = x12_bridge_outs_generation();
     x12RRRefreshMode(pScreen, pScreen->width, pScreen->height);
     return TRUE;
@@ -500,6 +526,11 @@ static CloseScreenProcPtr x12_saved_close;
 static Bool
 x12CloseScreen(ScreenPtr pScreen)
 {
+    for (int i=0; i<X12_PRESENT_QUEUE; i++) {
+        if (waits[i].timer) TimerFree(waits[i].timer);
+        waits[i].timer = NULL;
+    }
+    memset(clocks,0,sizeof clocks);
     if (bridge_screen == pScreen) {
         bridge_screen = NULL;
     }
@@ -523,20 +554,23 @@ x12CloseScreen(ScreenPtr pScreen)
 // session resize is a fresh backing store and not the fbScreenInit
 // buffer, so the source of truth is the pixmap itself and not our
 // frame store pointer
-static void
-x12_pump_pixmap(ScreenPtr pScreen, PixmapPtr pix, RegionPtr rgn)
+static Bool
+x12_pump_boxes(ScreenPtr pScreen, RegionPtr rgn)
 {
+    PixmapPtr pix = pScreen->GetScreenPixmap(pScreen);
     uint32_t w = x12_bridge_surface_width();
     uint32_t h = x12_bridge_surface_height();
     uint32_t pitch = w * 4;
     void *pool = NULL;
     x12_bridge_output_pixels(&pool);
     if (!pool) {
-        return;
+        return FALSE;
     }
     if (!pix) {
-        return;
+        return FALSE;
     }
+    if (pix->drawable.width != w || pix->drawable.height != h ||
+        pScreen->width != (int)w || pScreen->height != (int)h) return FALSE;
     int n = RegionNumRects(rgn);
     BoxPtr boxes = RegionRects(rgn);
     if (x12_bridge_dmabuf_active()) {
@@ -545,71 +579,65 @@ x12_pump_pixmap(ScreenPtr pScreen, PixmapPtr pix, RegionPtr rgn)
         // into it on the gpu, one blit per box, no row ever crosses
         // the wire
         x12_glamor_target_blit(pScreen, rgn);
-        x12_glamor_finish();
+        int fence = x12_glamor_fence();
+        if (fence >= 0 && !x12_bridge_fence(fence)) {
+            ErrorF("Xx12: cannot send render fence\n");
+            return FALSE;
+        }
         // the filled buffer goes on the surface, the commit inside the
         // row push shows it and the destination hops to the buffer the
         // server just stopped scanning out
         x12_bridge_dmabuf_pin(x12_glamor_target_current());
         for (int i = 0; i < n; i++) {
-            int y0 = boxes[i].y1 < 0 ? 0 : boxes[i].y1;
-            int y1 = boxes[i].y2 > (int)h ? (int)h : boxes[i].y2;
-            x12_bridge_damage_rows(y0, y1);
+            x12_bridge_damage_rect(boxes[i].x1, boxes[i].y1, boxes[i].x2, boxes[i].y2);
         }
-        x12_bridge_commit();
+        if (!x12_bridge_commit()) return FALSE;
         x12_glamor_target_flip();
-        return;
+        return TRUE;
     }
     if (x12_glamor_active && x12_glamor_pump(pix, rgn, pool)) {
         for (int i = 0; i < n; i++) {
-            int y0 = boxes[i].y1 < 0 ? 0 : boxes[i].y1;
-            int y1 = boxes[i].y2 > (int)h ? (int)h : boxes[i].y2;
-            x12_bridge_damage_rows(y0, y1);
+            x12_bridge_damage_rect(boxes[i].x1, boxes[i].y1, boxes[i].x2, boxes[i].y2);
         }
-        x12_bridge_commit();
-        return;
+        return x12_bridge_commit();
     }
     if (!pix->devPrivate.ptr) {
-        return;
+        return FALSE;
     }
     const unsigned char *bits = pix->devPrivate.ptr;
     int stride = pix->devKind;
     for (int i = 0; i < n; i++) {
-        int y0 = boxes[i].y1;
-        int y1 = boxes[i].y2;
-        if (y0 < 0) {
-            y0 = 0;
-        }
-        if (y1 > (int)h) {
-            y1 = (int)h;
-        }
+        int x0 = boxes[i].x1 < 0 ? 0 : boxes[i].x1;
+        int x1 = boxes[i].x2 > (int)w ? (int)w : boxes[i].x2;
+        int y0 = boxes[i].y1 < 0 ? 0 : boxes[i].y1;
+        int y1 = boxes[i].y2 > (int)h ? (int)h : boxes[i].y2;
+        if (x1 <= x0 || y1 <= y0) continue;
         for (int y = y0; y < y1; y++) {
-            memcpy((unsigned char *)pool + (size_t)y * pitch,
-                   bits + (size_t)y * stride, (size_t)w * 4);
+            memcpy((unsigned char *)pool + (size_t)y * pitch + x0 * 4,
+                   bits + (size_t)y * stride + x0 * 4, (size_t)(x1 - x0) * 4);
         }
-        x12_bridge_damage_rows(y0, y1);
+        x12_bridge_damage_rect(x0, y0, x1, y1);
     }
     // one publish per flush: a commit per box shut the gate on the
     // first box and every later box of the flush was silently dropped
-    x12_bridge_commit();
+    return x12_bridge_commit();
 }
 
 static void
-x12_pump_boxes(ScreenPtr pScreen, RegionPtr rgn)
+x12FlushDamage(ScreenPtr pScreen)
 {
-    x12_pump_pixmap(pScreen, pScreen->GetScreenPixmap(pScreen), rgn);
+    if (pScreen && pending_ready && RegionNotEmpty(&pending_damage) &&
+        x12_bridge_gate_open() && x12_pump_boxes(pScreen, &pending_damage))
+        RegionEmpty(&pending_damage);
 }
 
 static void
 x12ShadowUpdate(ScreenPtr pScreen, shadowBufPtr pBuf)
 {
-    RegionPtr rgn = DamageRegion(pBuf->pDamage);
-    if (x12_bridge_gate_open()) {
-        x12_pump_boxes(pScreen, rgn);
-    } else {
-        // the shadow layer empties its damage right after this call,
-        // a gated push has to survive somewhere until the release
-        RegionUnion(&pending_damage, &pending_damage, rgn);
-    }
+    // Present copies and compositor updates both arrive as screen damage.
+    // Keep their union until the bridge has submitted the new frame.
+    RegionUnion(&pending_damage, &pending_damage, DamageRegion(pBuf->pDamage));
+    x12FlushDamage(pScreen);
 }
 
 // the x12 socket rides the dix main loop through the os notify layer,
@@ -621,6 +649,10 @@ x12NotifyFd(int fd, int ready, void *data)
     (void)ready;
     (void)data;
     if (x12_bridge_dispatch() != 0) {
+        if (getenv("X12_NESTED_SESSION")) {
+            GiveUp(0);
+            return;
+        }
         FatalError("Xx12: the X12 server hung up");
     }
     // a configure offer moves the root to the geometry the server
@@ -631,10 +663,13 @@ x12NotifyFd(int fd, int ready, void *data)
         x12_rr_outs_gen != x12_bridge_outs_generation()) {
         x12_rr_outs_gen = x12_bridge_outs_generation();
         x12RRUpdateConnections();
+        x12RRRefreshMode(bridge_screen,bridge_screen->width,bridge_screen->height);
     }
     if (bridge_screen) {
         uint32_t cw, ch;
+        // Fullscreen configure targets one head. KMS X11 spans their union.
         if (x12_bridge_take_configure(&cw, &ch) &&
+            !(kms_layout && (x12_bridge_output_control() || x12_bridge_out_count() > 1)) &&
             ((int)cw != bridge_screen->width ||
              (int)ch != bridge_screen->height)) {
             x12ResizeDix(bridge_screen, (int)cw, (int)ch);
@@ -649,6 +684,8 @@ x12NotifyFd(int fd, int ready, void *data)
     if (bridge_screen && !geometry_fixed) {
         uint32_t w, h;
         if (x12_bridge_preferred_size(&w, &h) &&
+            (!(kms_layout && x12_bridge_output_control()) ||
+             w > (uint32_t)bridge_screen->width || h > (uint32_t)bridge_screen->height) &&
             ((int)w != bridge_screen->width ||
              (int)h != bridge_screen->height)) {
             x12ResizeDix(bridge_screen, (int)w, (int)h);
@@ -666,11 +703,7 @@ x12NotifyFd(int fd, int ready, void *data)
     // parked damage goes out right here too, waiting for the block
     // handler beat would queue whole repaints behind a busy dix main
     // loop
-    if (bridge_screen && pending_ready &&
-        RegionNotEmpty(&pending_damage) && x12_bridge_gate_open()) {
-        x12_pump_boxes(bridge_screen, &pending_damage);
-        RegionEmpty(&pending_damage);
-    }
+    x12FlushDamage(bridge_screen);
 }
 
 static void
@@ -681,11 +714,7 @@ x12BlockHandler(void *data, void *timeout)
     x12_bridge_flush();
     // a resize the gate refused goes out on the first open beat
     x12_bridge_commit_queued();
-    if (bridge_screen && pending_ready &&
-        RegionNotEmpty(&pending_damage) && x12_bridge_gate_open()) {
-        x12_pump_boxes(bridge_screen, &pending_damage);
-        RegionEmpty(&pending_damage);
-    }
+    x12FlushDamage(bridge_screen);
 }
 
 static void
@@ -728,17 +757,20 @@ x12_swapchain_rebuild(ScreenPtr pScreen, uint32_t w, uint32_t h)
     x12_glamor_target_destroy();
     int fds[2];
     uint32_t strides[2];
+    uint64_t mods[2];
     for (int i = 0; i < 2; i++) {
-        if (!x12_glamor_target_create(pScreen, w, h, &fds[i], &strides[i])) {
+        if (!x12_glamor_target_create(pScreen, w, h, &fds[i], &strides[i], &mods[i])) {
             for (int j = 0; j < i; j++) {
                 close(fds[j]);
             }
+            x12_glamor_target_destroy();
+            x12_bridge_dmabuf_reset();
             return FALSE;
         }
     }
     x12_bridge_dmabuf_reset();
-    int s0 = x12_bridge_dmabuf_attach(fds[0], strides[0], 0, w, h);
-    int s1 = s0 >= 0 ? x12_bridge_dmabuf_attach(fds[1], strides[1], 0, w, h)
+    int s0 = x12_bridge_dmabuf_attach(fds[0], strides[0], mods[0], w, h);
+    int s1 = s0 >= 0 ? x12_bridge_dmabuf_attach(fds[1], strides[1], mods[1], w, h)
                      : -1;
     if (s0 < 0 || s1 < 0 || !x12_bridge_dmabuf_show(0)) {
         // the attach owns the fd on every path and closed it already,
@@ -748,6 +780,9 @@ x12_swapchain_rebuild(ScreenPtr pScreen, uint32_t w, uint32_t h)
         if (s0 < 0) {
             close(fds[1]);
         }
+        x12_glamor_target_destroy();
+        x12_bridge_dmabuf_reset();
+        x12_bridge_resize(w, h);
         return FALSE;
     }
     // the blit destination hops to the second buffer, the first pump
@@ -774,6 +809,8 @@ x12ResizeDix(ScreenPtr pScreen, int w, int h)
     SetRootClip(pScreen, ROOT_CLIP_NONE);
     PixmapPtr pix = pScreen->GetScreenPixmap(pScreen);
     shadowRemove(pScreen, pix);
+    int copy_w = w < pScreen->width ? w : pScreen->width;
+    int copy_h = h < pScreen->height ? h : pScreen->height;
 
     if (x12_glamor_active) {
         // the screen store is a texture, it cannot retarget in place:
@@ -786,18 +823,31 @@ x12ResizeDix(ScreenPtr pScreen, int w, int h)
         if (!fresh) {
             FatalError("Xx12: glamor backing pixmap for %dx%d refused", w, h);
         }
+        GCPtr gc = GetScratchGC(pScreen->rootDepth, pScreen);
+        if (gc) {
+            ValidateGC(&fresh->drawable, gc);
+            RegionPtr exposed = gc->ops->CopyArea(&pix->drawable, &fresh->drawable, gc,
+                                                  0, 0, copy_w, copy_h, 0, 0);
+            if (exposed) RegionDestroy(exposed);
+            FreeScratchGC(gc);
+        }
         pScreen->SetScreenPixmap(fresh);
         TraverseTree(pScreen->root, x12_set_pixmap_visit, pix);
         pScreen->ResizeWindow(pScreen->root, 0, 0, w, h, NULL);
         shadowAdd(pScreen, fresh, x12ShadowUpdate, NULL, 0, NULL);
+        if (cursor_delegated) pScreen->DestroyPixmap(pix);
     } else {
         int bytes_pad = PixmapBytePad(w, 24);
-        free(fb_bits);
-        fb_padded_width = bytes_pad / 4;
-        fb_bits = calloc((size_t)bytes_pad * h, 1);
-        if (!fb_bits) {
+        unsigned char *fresh = calloc((size_t)bytes_pad * h, 1);
+        if (!fresh) {
             FatalError("Xx12: frame store for %dx%d refused", w, h);
         }
+        for (int row = 0; row < copy_h; row++)
+            memcpy(fresh + (size_t)row * bytes_pad,
+                   (unsigned char *)fb_bits + (size_t)row * pix->devKind, (size_t)copy_w * 4);
+        free(fb_bits);
+        fb_bits = (void *)fresh;
+        fb_padded_width = bytes_pad / 4;
         // the same pixmap object retargets onto the fresh bits: the
         // sprite damage, the window pixmaps and every dix reference
         // stay valid
@@ -822,10 +872,11 @@ x12ResizeDix(ScreenPtr pScreen, int w, int h)
     RRScreenSizeNotify(pScreen);
     update_desktop_dimensions();
     // the mode follows the session, xrandr clients re-read the output
-    x12RRRefreshMode(pScreen, w, h);
+    if (!(kms_layout && x12_bridge_output_control()))
+        x12RRRefreshMode(pScreen, w, h);
     // damage rects of the old geometry mean nothing on the new one,
     // the fresh root paint reopens the whole frame
-    RegionEmpty(&pending_damage);
+    RegionReset(&pending_damage, &box);
     if (x12_bridge_dmabuf_active()) {
         // the old scanout buffers die with the old geometry, a fresh
         // pair keeps the direct mode alive and a refusal walks back to
@@ -844,6 +895,9 @@ x12RRScreenSetSize(ScreenPtr pScreen, CARD16 width, CARD16 height,
 {
     (void)mmWidth;
     (void)mmHeight;
+    if (kms_layout && (width != pScreen->width || height != pScreen->height) &&
+        (!x12_bridge_output_control() || !x12_isolate_display_control()))
+        return FALSE;
     if (!x12ResizeDix(pScreen, width, height)) {
         return FALSE;
     }
@@ -887,7 +941,7 @@ x12CreateScreenResources(ScreenPtr pScreen)
             return FALSE;
         }
         pScreen->SetScreenPixmap(tex);
-        // the scanout pair are fresh linear dumb allocations, the
+        // the scanout pair are GBM allocations, the
         // server flips between them on the vblank; the live texture
         // export is unreliable, the drivers snapshot or tile it
         if (!x12_swapchain_rebuild(pScreen, pScreen->width,
@@ -904,6 +958,64 @@ x12CreateScreenResources(ScreenPtr pScreen)
     }
     return ret;
 }
+
+// In delegated mode X12 already knows the physical pointer coordinates.
+static Bool cursor_realize(DeviceIntPtr dev, ScreenPtr screen, CursorPtr cursor)
+{
+    (void)dev; (void)screen; (void)cursor;
+    return TRUE;
+}
+static Bool cursor_init(DeviceIntPtr dev, ScreenPtr screen)
+{
+    (void)dev; (void)screen;
+    return TRUE;
+}
+static void cursor_cleanup(DeviceIntPtr dev, ScreenPtr screen)
+{
+    (void)dev; (void)screen;
+}
+static void cursor_move(DeviceIntPtr dev, ScreenPtr screen, int x, int y)
+{
+    (void)dev; (void)screen; (void)x; (void)y;
+}
+static void cursor_set(DeviceIntPtr dev, ScreenPtr screen, CursorPtr cursor, int x, int y)
+{
+    (void)dev; (void)screen; (void)x; (void)y;
+    CursorBitsPtr b = cursor ? cursor->bits : NULL;
+    if (!b || !b->width || !b->height || b->emptyMask) {
+        x12_bridge_cursor(NULL, 0, 0);
+        return;
+    }
+    uint32_t image[64*64] = {0};
+    unsigned side = b->width > b->height ? b->width : b->height;
+    if (side < 64) side = 64;
+    unsigned pitch = BitmapBytePad(b->width);
+    for (unsigned j = 0; j < 64; j++) {
+        unsigned sy = j*side/64;
+        if (sy >= b->height) break;
+        for (unsigned i = 0; i < 64; i++) {
+            unsigned sx = i*side/64;
+            if (sx >= b->width) break;
+            if (b->argb) {
+                image[j*64+i] = b->argb[sy*b->width+sx];
+            } else {
+                unsigned k = sy*pitch + sx/8;
+                unsigned bit = BITMAP_BIT_ORDER == LSBFirst ? sx%8 : 7-sx%8;
+                if (!(b->mask[k] & (1u << bit))) continue;
+                int fg = b->source[k] & (1u << bit);
+                unsigned r = fg ? cursor->foreRed : cursor->backRed;
+                unsigned g = fg ? cursor->foreGreen : cursor->backGreen;
+                unsigned blue = fg ? cursor->foreBlue : cursor->backBlue;
+                image[j*64+i] = 0xff000000u | (r>>8)<<16 | (g>>8)<<8 | (blue>>8);
+            }
+        }
+    }
+    x12_bridge_cursor(image, b->xhot*64/side, b->yhot*64/side);
+}
+
+static miPointerSpriteFuncRec cursor_ops = {
+    cursor_realize, cursor_realize, cursor_set, cursor_move, cursor_init, cursor_cleanup
+};
 
 static Bool
 x12ScreenInit(ScreenPtr pScreen, int argc, char **argv)
@@ -938,6 +1050,10 @@ x12ScreenInit(ScreenPtr pScreen, int argc, char **argv)
     // shadowSetup bypasses every damage report and the frame never
     // pumps
     x12_glamor_init(pScreen);
+    // Shadow temporarily unwraps and reinstalls GetImage on every read.
+    // Install underneath it so a fallback read cannot lose our hook.
+    x12_saved_get_image = pScreen->GetImage;
+    pScreen->GetImage = x12GetImage;
     if (!shadowSetup(pScreen)) {
         return FALSE;
     }
@@ -945,10 +1061,6 @@ x12ScreenInit(ScreenPtr pScreen, int argc, char **argv)
     // the dri3 hooks ride on the glamor context, clients render on the
     // gpu as soon as the extension answers an open
     x12_dri3_init(pScreen);
-
-    // pixel reads ride the gl readback while the direct scanout holds
-    x12_saved_get_image = pScreen->GetImage;
-    pScreen->GetImage = x12GetImage;
 
     // randr carries the session resize, both the xrandr client path
     // and the mode driven path land in the same hook
@@ -968,7 +1080,15 @@ x12ScreenInit(ScreenPtr pScreen, int argc, char **argv)
         x12PresentInit(pScreen);
     }
 
-    miDCInitialize(pScreen, &x12PointerCursorFuncs);
+    const char *delegate = getenv("X12_BRIDGE_CURSOR");
+    if (delegate && !strcmp(delegate, "1") && x12_bridge_cursor_init()) {
+        if (!miPointerInitialize(pScreen, &cursor_ops, &x12PointerCursorFuncs, FALSE))
+            return FALSE;
+        ErrorF("Xx12: cursor delegated to X12\n");
+        cursor_delegated = TRUE;
+    } else if (!miDCInitialize(pScreen, &x12PointerCursorFuncs)) {
+        return FALSE;
+    }
 
     if (x12_bridge_output_setup((uint32_t)x12_width,
                                 (uint32_t)x12_height, NULL, NULL) != 0) {
@@ -1005,6 +1125,7 @@ InitOutput(ScreenInfo *screen_info, int argc, char **argv)
     if (!sock || !*sock) {
         FatalError("Xx12: X12_BRIDGE_SOCKET is not set");
     }
+    kms_layout = getenv("X12_KMS_LAYOUT") && !strcmp(getenv("X12_KMS_LAYOUT"),"1");
     if (!x12_bridge_start(sock)) {
         FatalError("Xx12: the X12 server at %s refused the handshake",
                    sock);

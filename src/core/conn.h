@@ -27,6 +27,8 @@ struct x12_conn {
     size_t in_len;
     uint8_t out[X12_IO_BUF];
     size_t out_len;
+    size_t motion_tail;
+    uint32_t motion_object, motion_surface;
     int in_fds[X12_MAX_FDS];
     size_t n_in_fds;
     int out_fds[X12_MAX_FDS];
@@ -39,6 +41,7 @@ struct x12_conn {
     // seat objects this client bound, 0 means no device. one pointer
     // and one keyboard per client, a second get refuses loudly
     uint32_t pointer_id, keyboard_id;
+    int pointer_relative_motion;
     // the clipboard device, one per connection like the seat devices
     uint32_t data_device_id;
     // the cursor sprite the client set: a roleless surface drawn at the

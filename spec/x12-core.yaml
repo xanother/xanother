@@ -281,7 +281,7 @@ interfaces:
       - {name: destroy, opcode: 2, args: []}
 
   - name: x12_seat
-    version: 2
+    version: 3
     summary: input seat, capability gated
     requests:
       - {name: get_pointer, opcode: 0, args: [{name: id, type: new_id, interface: x12_pointer}]}
@@ -301,11 +301,12 @@ interfaces:
         - touch
 
   - name: x12_pointer
-    version: 1
+    version: 2
     summary: pointer events in surface local fixed coordinates, button indices 1 left, 2 right, 3 middle
     requests:
       - {name: set_cursor, opcode: 0, args: [{name: serial, type: uint32}, {name: surface, type: object, interface: x12_surface, nullable: true}, {name: hotspot_x, type: int32}, {name: hotspot_y, type: int32}]}
       - {name: release, opcode: 1, args: []}
+      - {name: enable_relative_motion, opcode: 2, args: []}
     events:
       - {name: enter, opcode: 0, args: [{name: serial, type: uint32}, {name: surface, type: object}, {name: x, type: fixed24p8}, {name: y, type: fixed24p8}]}
       - {name: leave, opcode: 1, args: [{name: serial, type: uint32}, {name: surface, type: object}]}
@@ -315,6 +316,9 @@ interfaces:
       - {name: axis_stop, opcode: 5, args: [{name: axis, type: enum, of: axis_kind}]}
       # frame batches the events above, clients must not act before it
       - {name: frame, opcode: 6, args: []}
+      # Opt-in replacement for motion on relative devices. Deltas are
+      # unaccelerated and are reported even at the edge of the output.
+      - {name: motion_relative, opcode: 7, args: [{name: surface, type: object}, {name: x, type: fixed24p8}, {name: y, type: fixed24p8}, {name: dx, type: fixed24p8}, {name: dy, type: fixed24p8}]}
     enums:
       button_state:
         - pressed

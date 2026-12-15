@@ -77,11 +77,20 @@ parse_hostport(const char *s, struct x12_net_addr *out)
         return -1;
     }
     hlen = (size_t)(colon - s);
+    int bracketed = s[0] == '[';
+    if (bracketed) {
+        if (hlen < 3 || colon[-1] != ']') return -1;
+        s++;
+        hlen -= 2;
+    } else if (memchr(s,'[',hlen) || memchr(s,']',hlen)) return -1;
     if (hlen >= sizeof(out->host)) {
         return -1;
     }
     memcpy(out->host, s, hlen);
     out->host[hlen] = 0;
+    struct in6_addr ip6;
+    if ((bracketed || strchr(out->host,':')) &&
+        inet_pton(AF_INET6,out->host,&ip6) != 1) return -1;
     // atoi would swallow trailing garbage like 80abc
     char *end;
     long port = strtol(colon + 1, &end, 10);

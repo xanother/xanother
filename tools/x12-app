@@ -1,0 +1,198 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+"""Launch one X12 application with a local graphics profile."""
+import argparse
+import json
+import uuid
+import configparser
+import os
+from pathlib import Path
+import shutil
+import subprocess as sp
+import sys
+import tempfile
+
+root = Path(__file__).resolve().parent
+
+# runpy.run_path does not add a script's directory to the import path.
+sys.path.insert(0, str(root))
+try:
+    from x12_apps import (APPS, APP_GROUPS, ELECTRON, ELECTRON_X11, ELECTRON_X12_SYNC,
+                          FIREFOX_X11, FLATPAK_X11, native_binary, qt_x11_environment)
+finally:
+    sys.path.pop(0)
+
+
+def profile(app, mode, flatpak=False):
+    env, flags = {}, []
+    if mode == "zink":
+        env.update(__GLX_VENDOR_LIBRARY_NAME="mesa", MESA_LOADER_DRIVER_OVERRIDE="zink",
+                   GALLIUM_DRIVER="zink")
+    if app in ELECTRON:
+        env["ELECTRON_OZONE_PLATFORM_HINT"] = "x11"
+        flags = [ELECTRON_X11]
+        if mode == "gpu" and os.getenv("X12_BRIDGE_SOCKET"):
+            flags.append(ELECTRON_X12_SYNC)
+        if mode in ("compat","software"):
+            flags.extend(["--disable-gpu-compositing","--disable-zero-copy",
+                          "--disable-gpu-rasterization"])
+        if mode == "software":
+            flags.append("--disable-gpu")
+        elif mode == "vulkan":
+            flags.extend(["--use-gl=angle", "--use-angle=vulkan"])
+    elif app == "firefox" and os.getenv("X12_BRIDGE_SOCKET"):
+        env.update(FIREFOX_X11)
+    elif app in ("obs", "telegram"):
+        env.update(qt_x11_environment(app, flatpak))
+        if app == "telegram":
+            if mode == "software":
+                env.update(QT_XCB_GL_INTEGRATION="none", QT_QUICK_BACKEND="software",
+                           QT_OPENGL="software")
+                env.pop("QSG_RHI_BACKEND", None)
+            elif mode != "gpu":
+                env.update(QT_XCB_GL_INTEGRATION="xcb_glx", QSG_RHI_BACKEND="opengl")
+            env["QSG_INFO"] = "1"
+    return env, flags
+
+def obs_scenes(flatpak=True):
+    """Create one separate OBS collection. Never replace existing scenes."""
+    if flatpak:
+        base=Path.home()/".var/app/com.obsproject.Studio/config/obs-studio/basic"
+    else:
+        config = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home()/".config")
+        base = config / "obs-studio/basic"
+    folder=base/"scenes"
+    folder.mkdir(mode=0o700,parents=True,exist_ok=True)
+    name="X12 Monitors 653"
+    path=folder/"X12_Monitors_653.json"
+    if path.exists():
+        if json.loads(path.read_text()).get("name") != name:
+            raise RuntimeError("OBS scene file name is already in use")
+        return name
+    count=1
+    try:
+        lines=sp.check_output(["xrandr","--listactivemonitors"],text=True,timeout=3)
+        count=max(1,min(8,int(lines.splitlines()[0].split()[-1])))
+    except (OSError,sp.SubprocessError,ValueError,IndexError):
+        pass
+    width,height=1920,1080
+    profiles=list((base/"profiles").glob("*/basic.ini"))
+    if len(profiles)==1:
+        conf=configparser.ConfigParser(interpolation=None,strict=False)
+        try:
+            conf.read(profiles[0],encoding="utf-8-sig")
+            w,h=conf.getint("Video","BaseCX"),conf.getint("Video","BaseCY")
+            if 0<w<=16384 and 0<h<=16384: width,height=w,h
+        except (ValueError,configparser.Error,UnicodeError):
+            pass
+    sources=[]
+    order=[]
+    for i in range(count):
+        scene="X12 Monitor "+str(i+1)
+        title="X12 XSHM "+str(i+1)
+        uid=str(uuid.uuid4())
+        sources.append(dict(name=title,uuid=uid,id="xshm_input",versioned_id="xshm_input",
+                            settings=dict(screen=i,show_cursor=True,advanced=False)))
+        item=dict(name=title,source_uuid=uid,id=1,visible=True,align=5,
+                  pos=dict(x=0.0,y=0.0),scale=dict(x=1.0,y=1.0),
+                  bounds_type=2,bounds_align=0,bounds=dict(x=float(width),y=float(height)))
+        sources.append(dict(name=scene,uuid=str(uuid.uuid4()),id="scene",versioned_id="scene",
+                            settings=dict(id_counter=1,items=[item])))
+        order.append(dict(name=scene))
+    payload=dict(name=name,sources=sources,scene_order=order,current_scene=order[0]["name"],
+                 current_program_scene=order[0]["name"])
+    with tempfile.NamedTemporaryFile(mode="w",dir=folder,delete=False) as out:
+        json.dump(payload,out)
+    try:
+        os.link(out.name, path)
+    except FileExistsError:
+        if json.loads(path.read_text()).get("name") != name:
+            raise RuntimeError("OBS scene file name is already in use")
+    finally:
+        os.unlink(out.name)
+    return name
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("app", choices=APPS)
+    parser.add_argument("--flatpak", action="store_true")
+    parser.add_argument("--scenes", action="store_true")
+    parser.add_argument("--screen-share", action="store_true",
+                        help="дать Electron-приложению доступ к экрану X12")
+    modes = parser.add_mutually_exclusive_group()
+    for name in ("gpu", "zink", "vulkan", "software", "compat"):
+        modes.add_argument("--"+name, dest="mode", action="store_const", const=name)
+    parser.set_defaults(mode="gpu")
+    opt = parser.parse_args()
+    if opt.scenes and opt.app != "obs":
+        parser.error("--scenes requires obs")
+    if opt.screen_share and opt.app not in ELECTRON:
+        parser.error("--screen-share requires an Electron app")
+    if opt.mode=="compat" and opt.app not in ELECTRON:
+        parser.error("--compat requires an Electron app")
+    if os.geteuid() == 0:
+        parser.error("Запускай от обычного пользователя.")
+    if opt.mode == "vulkan" and opt.app != "obsidian":
+        parser.error("--vulkan доступен для Obsidian через ANGLE.")
+    if opt.app == "steam" and opt.mode == "software":
+        parser.error("Для Steam доступны --gpu и --zink.")
+    if opt.app == "obs" and opt.mode != "gpu":
+        parser.error("OBS использует собственные настройки рендеринга.")
+    package = APPS[opt.app][2]
+    binary = None if opt.flatpak else native_binary(opt.app)
+    flatpak = shutil.which("flatpak") if not binary else None
+    if not binary and (not flatpak or sp.run(
+            [flatpak, "info", package], stdout=sp.DEVNULL, stderr=sp.DEVNULL,
+            timeout=5).returncode):
+        parser.error(f"{opt.app} не найдена в PATH или среди установленных Flatpak.")
+
+    extra, args = profile(opt.app, opt.mode, bool(flatpak))
+    env = dict(os.environ)
+    directory = Path(env.get("XAUTHORITY") or "/").parent
+    if opt.app in APP_GROUPS:
+        suffix = "-share.auth" if opt.screen_share else ".auth"
+        group = directory / (opt.app + suffix)
+        if group.is_file():
+            env["XAUTHORITY"] = str(group)
+        elif opt.screen_share:
+            parser.error("Запусти демонстрацию из сессии X12.")
+    if opt.app == "obs":
+        capture = directory / "capture.auth"
+        if not capture.is_file() or not env.get("DISPLAY"):
+            parser.error("Запусти OBS из сессии X12.")
+        env["XAUTHORITY"] = str(capture)
+    if opt.scenes:
+        args.extend(["--collection", obs_scenes(bool(flatpak))])
+    if binary:
+        cmd = [binary, *args]
+    else:
+        sockets = []
+        if opt.app in APP_GROUPS or opt.app in ("firefox", "obs", "telegram"):
+            sockets = FLATPAK_X11
+            extra.update(XDG_SESSION_TYPE="x11", GDK_BACKEND="x11")
+        cmd = [flatpak, "run", *sockets, *[f"--env={k}={v}" for k,v in extra.items()], package, *args]
+    state = Path(os.getenv("XDG_STATE_HOME") or Path.home()/".local/state")/"x12"
+    state.mkdir(mode=0o700,parents=True,exist_ok=True)
+    env.update(extra)
+    with tempfile.NamedTemporaryFile(dir=state,prefix=opt.app+"-",suffix=".log",delete=False) as log:
+        print("Журнал",log.name,flush=True)
+        def record(line):
+            log.write((line+"\n").encode())
+            log.flush()
+        record(f"X12 requested={opt.mode} app={opt.app} launcher={cmd[0]}")
+        record("args="+" ".join(args))
+        record("authority="+Path(env.get("XAUTHORITY","")).name)
+        for key in ("X12_PROFILE","X12_BRIDGE_RENDER_NODE","LIBGL_ALWAYS_SOFTWARE",
+                    "LIBGL_DRI3_DISABLE", *extra):
+            if key in env:
+                record(f"{key}={env[key]}")
+        proc = sp.Popen(cmd, env=env, stdout=log, stderr=sp.STDOUT)
+        rc = proc.wait()
+        record(f"\nExit {rc}")
+        return rc if rc >= 0 else 128-rc
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except (OSError, RuntimeError, ValueError, sp.SubprocessError) as err:
+        sys.exit(str(err))

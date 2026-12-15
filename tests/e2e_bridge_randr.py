@@ -77,7 +77,9 @@ def main():
         bridge = subprocess.Popen(
             [str(BRIDGE), f":{display}", "-ac", "-noreset"],
             stdout=f, stderr=f,
-            env={"PATH": "/usr/bin:/bin", "X12_BRIDGE_SOCKET": str(SOCK),
+            env={"LD_LIBRARY_PATH": os.environ.get("LD_LIBRARY_PATH", ""),
+                 "X12_BRIDGE_GLAMOR": os.environ.get("X12_BRIDGE_GLAMOR", "0"),
+                 "PATH": "/usr/bin:/bin", "X12_BRIDGE_SOCKET": str(SOCK),
                  # the manual mode set grabs the server, that is a
                  # manager move - the tool grant covers it
                  "X12_BRIDGE_GRANTS": "xrandr"})

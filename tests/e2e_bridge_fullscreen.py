@@ -106,7 +106,9 @@ def run_phase(fs_env, ready_dims):
     wfd = open_fifo()
     display = free_display()
     xsock = Path(f"/tmp/.X11-unix/X{display}")
-    env = {"PATH": "/usr/bin:/bin", "X12_BRIDGE_SOCKET": str(SOCK)}
+    env = {"LD_LIBRARY_PATH": os.environ.get("LD_LIBRARY_PATH", ""),
+           "X12_BRIDGE_GLAMOR": os.environ.get("X12_BRIDGE_GLAMOR", "0"),
+           "PATH": "/usr/bin:/bin", "X12_BRIDGE_SOCKET": str(SOCK)}
     if fs_env is not None:
         env["X12_BRIDGE_FULLSCREEN"] = fs_env
     f = open(OUT, "wb")

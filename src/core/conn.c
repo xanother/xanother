@@ -108,6 +108,7 @@ int x12_conn_park(struct x12_conn *c, uint64_t ttl_ns) {
     // counters
     x12_conn_release_fds(c);
     c->in_len = 0;
+    c->motion_tail = 0;
     c->out_len = 0;
     c->parked = 1;
     c->park_deadline = x12_now_ns() + ttl_ns;
@@ -135,6 +136,7 @@ struct x12_conn *x12_conn_resume(struct x12_conn *fresh, uint64_t token) {
         p->netbuf_len = fresh->netbuf_len;
         memcpy(p->out, fresh->out, fresh->out_len);
         p->out_len = fresh->out_len;
+        p->motion_tail = 0;
         memcpy(p->out_fds, fresh->out_fds,
                fresh->n_out_fds * sizeof fresh->out_fds[0]);
         p->n_out_fds = fresh->n_out_fds;
@@ -172,6 +174,8 @@ void x12_conn_parked_sweep(uint64_t now,
         i--;
         p->parked = 0;
         teardown(p);
+        // Consume the teardown flag. main.c also sweeps dead, unparked
+        // slots with fd < 0 and would otherwise run teardown twice.
         p->dead = 0;
     }
 }
@@ -242,23 +246,40 @@ int x12_conn_event_ts(struct x12_conn *c, const x12_iface_desc *iface,
     if (rc == X12_ERR_CAP) {
         // the client stopped reading its events, dropping them would
         // fake progress so the connection dies loudly instead
-        x12_conn_kill(c, "out buffer full");
+        x12_conn_kill(c, "event exceeds encoding buffer");
         return -1;
     }
     if (rc != X12_OK) {
         x12_conn_kill(c, "event encode failed");
         return -1;
     }
+    // Replace only a complete unsent absolute position. Never cross a
+    // click, focus transition, other event, surface or socket envelope.
+    int motion = !c->net && !c->tls && nargs == 3 &&
+                 !strcmp(evt, "motion") && !strcmp(iface->name, "x12_pointer");
+    if (motion && c->motion_tail == written && written <= c->out_len &&
+        c->motion_object == object && c->motion_surface == args[0].u64) {
+        memcpy(c->out + c->out_len - written, frame_scratch, written);
+        return 0;
+    }
+    c->motion_tail = 0;
     // network transports pay the envelope cost, compression inside it
     // keeps the big payloads small on the wire
     size_t wrapped = x12_net_wrap(c->net, c->out + c->out_len,
                                   X12_IO_BUF - c->out_len,
                                   frame_scratch, written);
     if (wrapped == 0) {
+        fprintf(stderr, "x12-server: stalled fd=%d queued=%zu next=%s bytes=%zu\n",
+                c->fd, c->out_len, evt, written);
         x12_conn_kill(c, "out buffer full");
         return -1;
     }
     c->out_len += wrapped;
+    if (motion && wrapped == written) {
+        c->motion_tail = written;
+        c->motion_object = object;
+        c->motion_surface = (uint32_t)args[0].u64;
+    }
     return 0;
 }
 
@@ -363,6 +384,7 @@ void x12_conn_flush(struct x12_conn *c) {
     }
     // a partial send keeps its tail queued, events are never dropped to
     // fake progress
+    if (c->out_len - off < c->motion_tail) c->motion_tail = 0;
     if (off == c->out_len) {
         c->out_len = 0;
     } else {

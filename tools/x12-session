@@ -1,0 +1,643 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+"""X12/Xx12 session manager. Default to an isolated desktop in a window."""
+import argparse
+import os
+from pathlib import Path
+import secrets
+import select
+import socket
+import hashlib
+import struct
+import threading
+import shutil
+import signal
+import subprocess as sp
+import sys
+import tempfile
+import time
+
+root = Path(__file__).resolve().parent
+
+# runpy.run_path does not add a script's directory to the import path.
+sys.path.insert(0, str(root))
+try:
+    from x12_apps import APP_GROUPS, ELECTRON, FIREFOX_X11, install_app_desktops
+finally:
+    sys.path.pop(0)
+
+build = root if (root / "x12-server").exists() else root.parent / "build"
+server = build / "x12-server"
+bridge = build / "Xx12" if build == root else build / "vendor/xserver/build/hw/x12/Xx12"
+children = []
+
+
+def spawn(cmd, **kwargs):
+    p = sp.Popen(cmd, start_new_session=True, **kwargs)
+    children.append(p)
+    return p
+
+
+def check():
+    for p in children:
+        if p.poll() is not None:
+            raise RuntimeError(f"{p.args[0]} exited during startup ({p.returncode})")
+
+
+def stop():
+    for sig in (signal.SIGTERM, signal.SIGKILL):
+        for p in reversed(children):
+            try:
+                os.killpg(p.pid, sig)
+            except ProcessLookupError:
+                pass
+        for p in children:
+            try:
+                p.wait(timeout=1)
+            except sp.TimeoutExpired:
+                pass
+
+
+def read_value(path):
+    try:
+        return path.read_text().strip()
+    except OSError:
+        return "?"
+
+
+def cards(base=Path("/sys/class/drm")):
+    for card in sorted(base.glob("card[0-9]*")):
+        if not card.name[4:].isdigit():
+            continue
+        outputs = sorted(p.parent.name for p in base.glob(card.name + "-*/status")
+                         if read_value(p) == "connected")
+        render = sorted(p.name for p in (card / "device/drm").glob("renderD*"))
+        driver = (card / "device/driver").resolve().name
+        yield card.name, driver, render, outputs
+
+
+def graphical():
+    return [k for k in ("DISPLAY", "WAYLAND_DISPLAY") if os.getenv(k)]
+
+
+def doctor():
+    print("X12 | session:", os.getenv("XDG_SESSION_TYPE", "?"),
+          "| tty:", os.ttyname(0) if os.isatty(0) else "-")
+    failed = False
+    for tool in [server, bridge, "xauth", "xkbcomp", "xdpyinfo", "dbus-run-session",
+                 "xfce4-session", "xfwm4"]:
+        if not shutil.which(str(tool)):
+            print("MISSING", tool)
+            failed = True
+    if os.access(server, os.X_OK):
+        features = sp.check_output([server, "--features"], text=True, timeout=3).strip()
+        print("Build:", features)
+        if not {"libinput", "kms"} <= set(features.split()):
+            print("Rebuild with libinput-devel and libX11-devel")
+            failed = True
+    found = list(cards())
+    for name, driver, nodes, outputs in found:
+        print(name, driver, "render:", ",".join(nodes) or "-",
+              "connected:", ",".join(outputs) or "-")
+        if driver == "nvidia":
+            print("nvidia_drm modeset:", read_value(Path("/sys/module/nvidia_drm/parameters/modeset")))
+    for key in ("X12_KMS_NODE", "X12_GPU_NODE"):
+        if os.getenv(key):
+            print(key, os.environ[key])
+            if key == "X12_KMS_NODE" and Path(os.environ[key]).resolve().name.startswith("renderD"):
+                print("KMS requires /dev/dri/cardN. A render node cannot control a display.")
+                failed = True
+            if not Path(os.environ[key]).exists():
+                print("Missing device override")
+                failed = True
+    if not any(row[3] for row in found):
+        print("No connected DRM output detected")
+        failed = True
+    if graphical():
+        print("KMS blocked in this terminal:", ", ".join(graphical()),
+              "is set. Log out and use a local TTY or X12 (Xfce) at login.")
+    print("Inspection only. DRM master, input access and scanout require a live session.")
+    return int(failed)
+
+
+def log_folder():
+    return Path(os.getenv("XDG_STATE_HOME") or Path.home() / ".local/state") / "x12"
+
+
+def last_log():
+    from collections import deque
+    files = [p for p in log_folder().glob("kms-*.log") if not p.is_symlink() and p.is_file()]
+    if not files:
+        raise RuntimeError(f"No KMS log in {log_folder()}")
+    latest = max(files, key=lambda p: p.stat().st_mtime_ns)
+    print(latest)
+    with latest.open(errors="replace") as stream:
+        for line in deque(stream, maxlen=100):
+            print(line.rstrip())
+    return 0
+
+
+def session_log():
+    folder = log_folder()
+    folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+    file = tempfile.NamedTemporaryFile(mode="w", dir=folder, prefix="kms-",
+                                       suffix=".log", delete=False)
+    print("X12 KMS log:", file.name, flush=True)
+    print("X12", time.strftime("%F %T"), file=file, flush=True)
+    return file
+
+
+def login_state():
+    result = sp.run(["loginctl", "show-session", "self", "--no-pager",
+                     "-p", "Service", "-p", "Seat", "-p", "Active", "-p", "Remote",
+                     "-p", "VTNr", "-p", "Class", "-p", "Type"],
+                    capture_output=True, text=True, timeout=3, check=True)
+    return dict(line.split("=", 1) for line in result.stdout.splitlines() if "=" in line)
+
+
+def await_login(log):
+    deadline = time.monotonic() + 12
+    while True:
+        state = login_state()
+        if (not state.get("Service", "").startswith("gdm-") or
+                state.get("Class") not in ("user", "user-early") or
+                state.get("Remote") != "no" or state.get("Seat") != "seat0" or
+                state.get("Type") == "x11"):
+            raise RuntimeError(f"Expected local GDM user login on seat0, got {state}")
+        if state.get("Active") == "yes" and int(state.get("VTNr") or 0) > 0:
+            print("GDM login:", state, file=log, flush=True)
+            return
+        if time.monotonic() >= deadline:
+            raise RuntimeError(f"GDM VT not active: {state}")
+        time.sleep(.2)
+
+
+def select_pair(rows, dev=Path("/dev/dri"), allowed=None):
+    if allowed is None:
+        allowed = lambda p: p.is_char_device() and os.access(p, os.R_OK | os.W_OK)
+    pairs = []
+    for name, driver, nodes, outputs in rows:
+        if not outputs or not (dev / name).is_char_device():
+            continue
+        for render in nodes:
+            if allowed(dev / render):
+                # Prefer the GPU driving most connectors, then NVIDIA on ties.
+                pairs.append((-len(outputs), driver != "nvidia", name, render))
+    if not pairs:
+        raise RuntimeError("No connected GPU with a usable render node. Check --doctor.")
+    _, _, card, render = min(pairs)
+    return str(dev / card), str(dev / render)
+
+
+def wait_display_check(cmd, env, log, host, bridge, desktop):
+    # The physical escape chord can stop the host while Xlib is blocked.
+    deadline = time.monotonic() + 55
+    with sp.Popen(cmd, env=env, stderr=log) as proc:
+        try:
+            while proc.poll() is None:
+                for name, child in (("X12", host), ("Xx12", bridge), ("Xfce", desktop)):
+                    if child.poll() is not None:
+                        raise RuntimeError(f"{name} exited during display check ({child.returncode})")
+                if time.monotonic() >= deadline:
+                    raise sp.TimeoutExpired(cmd, 55)
+                time.sleep(.1)
+            if proc.returncode:
+                raise sp.CalledProcessError(proc.returncode, cmd)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+
+
+def read_display(fd):
+    # Xserver writes the number and newline separately. Closing the pipe
+    # after just the digits can make its second write fail with EPIPE.
+    deadline = time.monotonic() + 20
+    record = b""
+    while len(record) < 32:
+        left = deadline - time.monotonic()
+        if left <= 0 or not select.select([fd], [], [], left)[0]:
+            raise RuntimeError("Xx12 startup timeout")
+        chunk = os.read(fd, 32 - len(record))
+        if not chunk:
+            break
+        record += chunk
+        if record.endswith(b"\n") and record[:-1].isdigit():
+            return record[:-1]
+    raise RuntimeError("Xx12 sent no complete display number")
+
+
+def start_kms(opts, log, managed, compat=False, readback=False, balanced=False, output_control=None):
+    rd, wr = os.pipe()
+    host_env = os.environ.copy()
+    host_env.pop("X12_OUTPUT_CONTROL_FD", None)
+    inherited = (wr,)
+    if output_control is not None:
+        fd = output_control.fileno()
+        host_env["X12_OUTPUT_CONTROL_FD"] = str(fd)
+        inherited += (fd,)
+    if readback:
+        host_env["X12_READBACK"] = "1"
+    if balanced:
+        host_env.pop("X12_READBACK", None)
+    if compat or readback or balanced:
+        host_env.update(X12_SW_CURSOR="1", X12_NO_SCANOUT="1", X12_VRR="0")
+    if managed:
+        if not (balanced or compat or readback):
+            host_env.setdefault("X12_REFRESH", "max")
+        host_env["X12_GDM_SESSION"] = "1"
+    else:
+        host_env.pop("X12_GDM_SESSION", None)
+    try:
+        try:
+            host = spawn([*opts, "--ready-fd", str(wr)], stderr=log,
+                         pass_fds=inherited, env=host_env)
+        finally:
+            os.close(wr)
+        if not select.select([rd], [], [], 25)[0]:
+            raise RuntimeError("KMS initialization timeout. Check --last-log.")
+        record = os.read(rd, 128).split()
+    finally:
+        os.close(rd)
+    if len(record) != 3:
+        raise RuntimeError("KMS initialization failed. Check --last-log.")
+    w, h, gpu = map(int, record)
+    if not (0 < w <= 8192 and 0 < h <= 8192):
+        raise RuntimeError(f"Unusable KMS canvas {w}x{h}")
+    if managed and not compat and gpu != 1:
+        raise RuntimeError("GPU canvas unavailable. Returning to GDM.")
+    return host, w, h
+
+
+def run(args, tmp, log=None):
+    if not args.kms:
+        return run_session(args, tmp, log)
+    server_control, bridge_control = socket.socketpair(type=socket.SOCK_SEQPACKET)
+    with server_control, bridge_control:
+        return run_session(args, tmp, log, server_control, bridge_control)
+
+
+def run_session(args, tmp, log, server_control=None, bridge_control=None):
+    if not os.access(server, os.X_OK) or not os.access(bridge, os.X_OK):
+        raise RuntimeError("Missing x12-server or Xx12. Run sh tools/build.sh first")
+    features = set(sp.check_output([server, "--features"], text=True, timeout=3).split())
+    if args.kms:
+        if not {"kms", "ready-fd"} <= features:
+            raise RuntimeError("Rebuild x12-server with KMS and readiness reporting")
+        if "libinput" not in features:
+            raise RuntimeError("Install libinput development files and rebuild for KMS")
+        if args.gdm:
+            if os.getuid() == 0:
+                raise RuntimeError("GDM login must run as the desktop user")
+            await_login(log)
+            rows = list(cards())
+            print("DRM inventory:", rows, file=log, flush=True)
+            if args.compat:
+                candidates = [(-len(outputs), driver != "nvidia", name)
+                              for name, driver, _, outputs in rows if outputs]
+                if not candidates:
+                    raise RuntimeError("No connected DRM output")
+                card, render = "/dev/dri/" + min(candidates)[2], "CPU"
+            else:
+                card, render = select_pair(rows)
+            print("GDM GPU:", card, render, file=log, flush=True)
+        elif graphical():
+            raise RuntimeError("KMS blocked by " + ", ".join(graphical()) +
+                               ". Log out, press Ctrl+Alt+F3, log in locally and retry. "
+                               "For a window omit --kms.")
+    elif not os.getenv("DISPLAY") or "x11-window" not in features:
+        raise RuntimeError("Window mode needs DISPLAY and a build with libX11 development files")
+    command = args.command or ["xfce4-session"]
+    for tool in ["xdpyinfo", "xauth", "xkbcomp", "dbus-run-session", command[0]]:
+        if not shutil.which(tool):
+            raise RuntimeError(f"Missing program: {tool}")
+    sock = str(tmp / "x12")
+    opts = [server, sock]
+    if args.kms:
+        opts += ["--kms", "--libinput"]
+        if args.gdm:
+            opts += ["--kms-node", card]
+            if not args.compat:
+                opts += ["--gpu-node", render]
+        elif os.getenv("X12_KMS_NODE"):
+            node = Path(os.environ["X12_KMS_NODE"])
+            if not node.is_absolute() or node.resolve().name.startswith("renderD"):
+                raise RuntimeError("Use an absolute KMS path such as /dev/dri/card2 or unset X12_KMS_NODE")
+            opts += ["--kms-node", str(node)]
+    else:
+        w, h = map(int, args.size.split("x"))
+        if not (320 <= w <= 8192 and 200 <= h <= 8192):
+            raise ValueError("Invalid window size")
+        opts += ["--x11-window", "--no-libinput", "--width", str(w), "--height", str(h)]
+    if not args.gdm and not args.cpu and (args.kms or args.gpu or os.getenv("X12_GPU_NODE")):
+        opts += ["--gpu-node", os.environ["X12_GPU_NODE"]] if os.getenv("X12_GPU_NODE") else ["--gpu"]
+    if args.kms:
+        host, w, h = start_kms(opts, log, args.gdm, args.compat, args.readback, args.balanced,
+                               server_control)
+        server_control.close()
+    else:
+        host = spawn(opts, stderr=log)
+    deadline = time.monotonic() + 15
+    while not Path(sock).is_socket():
+        check()
+        if time.monotonic() > deadline:
+            raise RuntimeError("X12 socket timeout")
+        time.sleep(.04)
+    env = os.environ.copy()
+    for key in ("DISPLAY", "WAYLAND_DISPLAY", "SESSION_MANAGER", "DBUS_SESSION_BUS_ADDRESS",
+                "X12_BRIDGE_WIDTH", "X12_BRIDGE_HEIGHT", "XDG_ACTIVATION_TOKEN",
+                "X12_OUTPUT_CONTROL_FD"):
+        env.pop(key, None)
+    if args.gdm:
+        for key in ("X12_BRIDGE_MAX_W", "X12_BRIDGE_MAX_H", "X12_KMS_NODE", "X12_GPU_NODE",
+                    "X12_NESTED_SESSION", "X12_GDM_SESSION", "WAYLAND_SOCKET"):
+            env.pop(key, None)
+        nvidia_bridge = args.balanced and any(
+            name == Path(card).name and driver in ("nvidia", "nvidia-drm")
+            for name, driver, _, _ in rows)
+        if nvidia_bridge:
+            print("Balanced NVIDIA: software X11 bridge, GPU compositor, GBM requested",
+                  file=log, flush=True)
+            args.profile = "balanced-nvidia-v2"
+        accel = "0" if args.compat or args.readback or nvidia_bridge else "1"
+        env.update(X12_BRIDGE_CARD=card, X12_BRIDGE_GLAMOR=accel, X12_BRIDGE_DRI3=accel)
+        if args.compat:
+            env["LIBGL_ALWAYS_SOFTWARE"] = "1"
+    env.pop("X12_BRIDGE_RENDER_NODE", None)
+    if args.gdm and accel == "1":
+        env["X12_BRIDGE_RENDER_NODE"] = render
+    if args.kms:
+        # Leave space for a wider desktop while keeping cursor allocations
+        # within the X12 per-client shared memory budget.
+        env.setdefault("X12_BRIDGE_MAX_W", "8192")
+        env.setdefault("X12_BRIDGE_MAX_H", str(max(h, 4096)))
+    if args.gdm:
+        env["X12_PROFILE"] = args.profile
+        print(f"X12 requested glamor={accel} dri3={accel}", file=log, flush=True)
+    auth = tmp / "Xauthority"
+    env.update(X12_DESKTOP_COORDS="1", XAUTHORITY=str(auth), X12_BRIDGE_SOCKET=sock, X12_BRIDGE_CURSOR="1",
+               X12_BRIDGE_FULLSCREEN="1", XDG_SESSION_TYPE="x11", GDK_BACKEND="x11",
+               QT_QPA_PLATFORM="xcb", XDG_CURRENT_DESKTOP="XFCE",
+               X12_BRIDGE_GRANTS="xfwm4,xfce4-session,xfce4-panel,xfdesktop,xfsettingsd,xfce4-display-s,wrapper-1.0,wrapper-2.0,xrandr")
+    if args.kms:
+        env["X12_KMS_LAYOUT"] = "1"
+    for key, value in FIREFOX_X11.items():
+        env.setdefault(key, value)
+    if args.gdm:
+        env.setdefault("MOZ_GTK_TITLEBAR_DECORATION", "system")
+    if not args.kms:
+        env["X12_NESTED_SESSION"] = "1"
+    cookie = secrets.token_hex(16)
+
+    # Separate cookie for the screen capture launcher. Xx12 accepts both
+    # cookies, while normal clients receive only the regular authority file.
+    capture = tmp / "capture.auth"
+    capture_cookie = secrets.token_hex(16)
+    server_auth = tmp / "server.auth"
+    group_auth = {tmp / f"{app}.auth": secrets.token_hex(16) for app in APP_GROUPS}
+    share_auth = {tmp / f"{app}-share.auth": secrets.token_hex(16) for app in ELECTRON}
+    credentials = {auth: cookie, capture: capture_cookie, **group_auth, **share_auth}
+    for path in credentials:
+        path.touch(mode=0o600)
+
+    def authorize(display):
+        for path, key in credentials.items():
+            sp.run(["xauth", "-q", "-f", path], input=f"add {display} . {key}\n",
+                   text=True, check=True, timeout=3)
+
+    # Xserver reads the cookies before returning its allocated display number.
+    authorize(":0")
+    server_auth.touch(mode=0o600)
+    server_auth.write_bytes(b"".join(path.read_bytes() for path in credentials))
+    rd, wr = os.pipe()
+    bridge_env = dict(env, X12_CAPTURE_COOKIE=capture_cookie,
+                      X12_APP_COOKIES="".join(group_auth.values()),
+                      X12_SHARE_COOKIES="".join(share_auth.values()))
+    inherited = (wr,)
+    if bridge_control is not None:
+        fd = bridge_control.fileno()
+        bridge_env["X12_OUTPUT_CONTROL_FD"] = str(fd)
+        inherited += (fd,)
+    try:
+        try:
+            x = spawn([bridge, "-displayfd", str(wr), "-auth", server_auth, "-nolisten", "tcp",
+                       "-noreset"], pass_fds=inherited, env=bridge_env, stderr=log, stdout=log)
+        finally:
+            os.close(wr)
+            if bridge_control is not None:
+                bridge_control.close()
+        try:
+            num = read_display(rd)
+        except RuntimeError as err:
+            raise RuntimeError(f"{err}, bridge={x.poll()}, host={host.poll()}") from err
+    finally:
+        os.close(rd)
+    display = ":" + num.decode()
+    authorize(display)
+    env["DISPLAY"] = display
+    sp.run(["xdpyinfo"], env=env, stdout=sp.DEVNULL, stderr=log, check=True, timeout=6)
+    check()
+    if not args.kms or args.trial or args.compat or args.readback or (args.gdm and nvidia_bridge):
+        # Keep the second XFCE session's settings and session restore files separate.
+        for key in ("XDG_CONFIG_HOME", "XDG_CACHE_HOME"):
+            folder = tmp / key
+            folder.mkdir()
+            env[key] = str(folder)
+    print(f"X12 ready on {display}", flush=True)
+    if log:
+        print(f"Xx12 ready on {display}, starting {command[0]}", file=log, flush=True)
+    if args.gdm and not (args.balanced or args.compat or args.readback):
+        # Xfwm only. Leave GLX and the DRI3 path available to applications.
+        wm = shutil.which("xfwm4")
+        if wm:
+            import shlex
+            bindir = tmp / "wm-bin"
+            bindir.mkdir()
+            wrapper = bindir / "xfwm4"
+            wrapper.write_text("#!/bin/sh\nexport LIBGL_DRI3_DISABLE=1\nexec " + shlex.quote(wm) +
+                               ' "$@" --compositor=off --vblank=off\n')
+            wrapper.chmod(0o700)
+            env["PATH"] = str(bindir) + os.pathsep + env["PATH"]
+    # Session-local entries only. Never change host Flatpak overrides.
+    if (root / "x12-app").is_file():
+        menus = tmp / "share" / "applications"
+        menus.mkdir(parents=True)
+        data_home = Path(env.get("XDG_DATA_HOME") or Path.home() / ".local/share")
+        data_dirs = env.get("XDG_DATA_DIRS") or "/usr/local/share:/usr/share"
+        install_app_desktops(menus, data_home, data_dirs, tmp)
+        env["XDG_DATA_DIRS"] = f"{menus.parent}:{data_dirs}"
+    desktop = spawn(["dbus-run-session", "--", *command], env=env,
+                    stderr=log if args.gdm else None)
+    if args.gdm:
+        env.pop("X12_CHECK_HEADS", None)
+        import re
+        if shutil.which("xrandr"):
+            try:
+                query = sp.run(["xrandr", "--query"], env=env, stdout=sp.PIPE,
+                               stderr=log, text=True, timeout=3)
+                heads = re.findall(r"^\S+ connected (?:primary )?(\d+x\d+)\+(\d+)\+(\d+)",
+                                   query.stdout, re.M)
+                print("X12 RandR", heads, file=log, flush=True)
+                env["X12_CHECK_HEADS"] = ";".join(x+","+y for _,x,y in heads if (x,y)!=("0","0"))
+            except (OSError, sp.TimeoutExpired) as err:
+                print("RandR probe:", err, file=log, flush=True)
+        fingerprint = repr(("6.5.1", args.profile, rows, card, w, h, os.getenv("X12_REFRESH"))).encode()
+        marker = log_folder() / ("checked6-" + hashlib.sha256(fingerprint).hexdigest()[:20])
+        probe = [build / "x12-display-check"]
+        if not marker.is_file():
+            probe.append("--confirm")
+        try:
+            wait_display_check(probe, env, log, host, x, desktop)
+        except (RuntimeError, sp.TimeoutExpired, sp.CalledProcessError) as err:
+            print(f"X12 startup failed: {err}, server={host.poll()}, "
+                  f"Xx12={x.poll()}, desktop={desktop.poll()}", file=log, flush=True)
+            return 1
+        check()
+        # xfsettingsd can clear the initial primary while restoring a
+        # saved display profile. Preserve any explicit live selection.
+        if shutil.which("xrandr"):
+            try:
+                layout = sp.run(["xrandr","--query"],env=env,stdout=sp.PIPE,
+                                stderr=log,text=True,timeout=3,check=True).stdout
+                origin = re.search(r"^([A-Za-z0-9_.-]+) connected \d+x\d+\+0\+0\b",layout,re.M)
+                if origin and " connected primary " not in layout:
+                    sp.run(["xrandr","--output",origin[1],"--primary"],env=env,
+                           stdout=log,stderr=log,timeout=3,check=True)
+                    print("Xfce primary restored",origin[1],file=log,flush=True)
+            except (OSError,sp.SubprocessError) as err:
+                print("Xfce primary check failed",err,file=log,flush=True)
+        if len(probe) > 1:
+            marker.touch(mode=0o600)
+        print("X12 desktop ready", file=log, flush=True)
+    while desktop.poll() is None:
+        if host.poll() is not None:
+            if log:
+                print(f"x12-server exit={host.returncode}", file=log, flush=True)
+            return host.returncode
+        if x.poll() is not None:
+            if log:
+                print(f"Xx12 exit={x.returncode}", file=log, flush=True)
+            return 1
+        time.sleep(.15)
+    if log:
+        print(f"desktop exit={desktop.returncode}", file=log, flush=True)
+    return desktop.returncode
+
+
+def control_address():
+    # Keep the address used by the already-running session and rescue tools.
+    return b"\0xanother-stage6-" + str(os.getuid()).encode()
+
+
+def watch_exit(listener):
+    while True:
+        try:
+            client, _ = listener.accept()
+        except OSError:
+            return
+        with client:
+            try:
+                client.settimeout(1)
+                creds = client.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12)
+                if struct.unpack("iII", creds)[1] != os.getuid():
+                    continue
+                if client.recv(4, socket.MSG_WAITALL) == b"exit":
+                    client.sendall(b"ok")
+                    os.kill(os.getpid(), signal.SIGTERM)
+                    return
+            except OSError:
+                continue
+
+
+def listen_exit():
+    control = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    control.bind(control_address())
+    control.listen(4)
+    threading.Thread(target=watch_exit, args=(control,), daemon=True).start()
+    return control
+
+
+def request_exit():
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
+        conn.settimeout(3)
+        conn.connect(control_address())
+        conn.sendall(b"exit")
+        if conn.recv(2) != b"ok":
+            raise RuntimeError("No acknowledgement from X12")
+    print("X12 exit requested")
+    return 0
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--exit", action="store_true", help="end your running X12 GDM session")
+    profiles = parser.add_mutually_exclusive_group()
+    profiles.add_argument("--balanced", action="store_true", help="GDM GPU with software cursor, no direct scanout or VRR")
+    profiles.add_argument("--readback", action="store_true", help="GDM GPU composition with a CPU copy to KMS")
+    profiles.add_argument("--compat", action="store_true", help="GDM CPU mode without glamor or direct scanout")
+    parser.add_argument("--last-log", action="store_true", help="show last 100 lines of latest KMS log")
+    parser.add_argument("--doctor", action="store_true", help="inspect build and DRM without taking the display")
+    parser.add_argument("--trial", type=int, metavar="SECONDS",
+                        help="end this test session automatically (10 to 300 seconds)")
+    parser.add_argument("--gdm", action="store_true", help="local GDM login with KMS and GPU")
+    parser.add_argument("--kms", action="store_true", help="direct DRM session on a free seat")
+    parser.add_argument("--size", default="1280x720", help="window mode WxH")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--cpu", action="store_true")
+    mode.add_argument("--gpu", action="store_true")
+    parser.add_argument("command", nargs=argparse.REMAINDER)
+    args = parser.parse_args()
+    if args.exit:
+        return request_exit()
+    args.profile = "cpu" if args.compat else "readback" if args.readback else "balanced" if args.balanced else "gpu"
+    if (args.compat or args.readback or args.balanced) and not args.gdm:
+        parser.error("select --gdm for a compatibility profile")
+    if args.last_log:
+        return last_log()
+    if args.doctor:
+        return doctor()
+    if args.gdm:
+        if args.cpu or args.trial or args.command:
+            parser.error("--gdm requires the GPU Xfce session")
+        args.kms = True
+        if args.compat and args.gpu:
+            parser.error("--compat conflicts with --gpu")
+    if args.trial is not None and not 10 <= args.trial <= 300:
+        parser.error("--trial must be between 10 and 300 seconds")
+    if args.command[:1] == ["--"]:
+        args.command.pop(0)
+    def terminate(sig, frame):
+        raise SystemExit(128 + sig)
+    for sig in (signal.SIGTERM, signal.SIGHUP):
+        signal.signal(sig, terminate)
+    control = None
+    with tempfile.TemporaryDirectory(prefix="x12-") as tmp:
+        try:
+            if args.trial:
+                def expired(sig, frame):
+                    print("X12 trial ended", flush=True)
+                    raise SystemExit(124)
+                signal.signal(signal.SIGALRM, expired)
+                signal.alarm(args.trial)
+            if args.kms and (args.gdm or not graphical()):
+                with session_log() as log:
+                    try:
+                        if args.gdm:
+                            control = listen_exit()
+                            print("X12 profile:", args.profile, file=log, flush=True)
+                        return run(args, Path(tmp), log)
+                    except Exception as error:
+                        print(error, file=log, flush=True)
+                        raise
+            return run(args, Path(tmp))
+        finally:
+            signal.alarm(0)
+            if control is not None:
+                control.close()
+            stop()
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except (RuntimeError, ValueError, OSError, sp.SubprocessError) as error:
+        sys.exit(f"x12-session: {error}")

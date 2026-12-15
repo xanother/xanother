@@ -10,5 +10,6 @@
 // client inside its own window tree, call once from ddx init before
 // the first client connects
 void x12_isolate_init(void);
+Bool x12_isolate_display_control(void);
 
 #endif

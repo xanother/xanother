@@ -122,13 +122,29 @@ static int run_scene(uint32_t seed) {
         for (int v = 0; v < n_views; v++) {
             x12_cpu_blend_view(cpu_fb, fw, fh, &views[v].view, &views[v].ref,
                                views[v].scale, &rects[k]);
-            x12_gpu_blend(&views[v].view, &views[v].ref, views[v].scale,
-                          &rects[k], 1);
+            if (seed & 1)
+                x12_gpu_blend_cached(&views[v].view, &views[v].ref, views[v].scale,
+                                     &rects[k], 1, (uint64_t)seed * 4 + v + 1);
+            else
+                x12_gpu_blend(&views[v].view, &views[v].ref, views[v].scale,
+                              &rects[k], 1);
         }
     }
 
     x12_gpu_readback((uint8_t *)gpu_fb, fw * 4);
     int ok = memcmp(cpu_fb, gpu_fb, fb_words * 4) == 0;
+
+    if (ok) {
+        struct x12_rect region = {3, 5, fw - 9, fh - 11};
+        memset(band_fb, 0xa5, fb_words * 4);
+        x12_gpu_readback_rect((uint8_t *)band_fb, fw * 4, &region);
+        for (uint32_t y = 0; y < fh; y++)
+            for (uint32_t x = 0; x < fw; x++) {
+                int inside = x >= 3 && x < fw - 6 && y >= 5 && y < fh - 6;
+                if (band_fb[y*fw+x] != (inside ? cpu_fb[y*fw+x] : 0xa5a5a5a5u))
+                    ok = 0;
+            }
+    }
 
     // the band readback rides the rows the frame damage covers, one
     // band over both rects when there are two

@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=X12 (Xfce, Compatible)
+Comment=Start Xfce with a software cursor and CPU composition
+Comment[ru]=Запустить Xfce с программным курсором и отрисовкой на CPU
+Exec=/usr/local/libexec/xanother-x12/x12-session --gdm --compat
+TryExec=/usr/local/libexec/xanother-x12/x12-session

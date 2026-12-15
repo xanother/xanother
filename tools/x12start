@@ -25,9 +25,8 @@ usage: x12start [options] [command ...]
   -sock ADDR    x12 listen address (default /tmp/x12-<uid>.sock)
   -ppm PATH     write the frame to a ppm after every draw
   -kms          output to the real drm screen (card from X12_KMS_NODE
-                or the first under /dev/dri)
-  -gpu          force the gl canvas (it turns on by itself when a
-                render node exists)
+                or automatic selection by connected monitor)
+  -gpu          request GL (override render node with X12_GPU_NODE)
   -no-gpu       hold the gl canvas off, the cpu path owns the screen
   -grants LIST  comm names the isolation lets see the window tree
                 (desktop shells come granted by default)
@@ -140,18 +139,20 @@ cleanup() {
 trap cleanup EXIT
 trap 'exit 130' INT TERM HUP
 
-# the kms backend names its drm card explicitly
+# The server pairs its actual KMS fd with a render node using libdrm.
 kms_node=${X12_KMS_NODE:-}
-if [ -z "$kms_node" ]; then
+have_card=no
+if [ -n "$kms_node" ]; then
+    have_card=yes
+else
     for n in /dev/dri/card*; do
-        [ -e "$n" ] && { kms_node=$n; break; }
+        [ -e "$n" ] && { have_card=yes; break; }
     done
 fi
 
-# zero-copy by default: whenever a render node is around the gl canvas
-# comes up and the dmabuf exports ride straight into scanout. a gl
-# stack that fails walks back to the cpu path on its own, so turning
-# this on ahead of the facts costs nothing but one log line
+if [ "$gpu" != skip ] && [ -n "${X12_GPU_NODE:-}" ]; then
+    gpu=yes
+fi
 if [ "$gpu" = no ]; then
     for n in /dev/dri/renderD*; do
         [ -e "$n" ] && { gpu=yes; break; }
@@ -160,13 +161,30 @@ fi
 
 # where the picture goes: the flags decide, otherwise the real screen
 # when there is drm and a ppm we can watch when there is not
-gl=
-[ "$gpu" = yes ] && gl=--gpu
+start_server() {
+    if [ "$gpu" = yes ]; then
+        if [ -n "${X12_GPU_NODE:-}" ]; then
+            set -- "$@" --gpu-node "$X12_GPU_NODE"
+        else
+            set -- "$@" --gpu
+        fi
+    fi
+    if [ "$run_kms" = yes ]; then
+        set -- "$@" --kms
+        if [ -n "$kms_node" ]; then
+            set -- "$@" --kms-node "$kms_node"
+        fi
+    fi
+    if [ -n "$frame" ]; then
+        set -- "$@" --ppm "$frame"
+    fi
+    exec "$server" "$sock" --width "$w" --height "$h" "$@"
+}
 frame=
 run_kms=no
 auto_kms=no
 if [ "$kms" = yes ]; then
-    [ -n "$kms_node" ] || {
+    [ "$have_card" = yes ] || {
         echo "x12start: no drm node under /dev/dri" >&2
         exit 1
     }
@@ -174,7 +192,7 @@ if [ "$kms" = yes ]; then
     frame=$ppm
 elif [ -n "$ppm" ]; then
     frame=$ppm
-elif [ -n "$kms_node" ]; then
+elif [ "$have_card" = yes ]; then
     run_kms=yes
     auto_kms=yes
 else
@@ -187,17 +205,7 @@ fi
 # not fatal, the ppm is
 attempt=1
 while :; do
-    if [ "$run_kms" = yes ] && [ -n "$frame" ]; then
-        "$server" "$sock" --width "$w" --height "$h" $gl \
-            --kms "$kms_node" --ppm "$frame" &
-    elif [ "$run_kms" = yes ]; then
-        "$server" "$sock" --width "$w" --height "$h" $gl \
-            --kms "$kms_node" &
-    elif [ -n "$frame" ]; then
-        "$server" "$sock" --width "$w" --height "$h" $gl --ppm "$frame" &
-    else
-        "$server" "$sock" --width "$w" --height "$h" $gl &
-    fi
+    start_server &
     server_pid=$!
 
     # a unix socket is a file we can wait on, the network transports
@@ -275,7 +283,7 @@ while :; do
 done
 
 note=
-[ "$run_kms" = yes ] && note=", on drm ($kms_node)"
+[ "$run_kms" = yes ] && note=", on drm (${kms_node:-auto})"
 [ -n "$frame" ] && note="$note, frame in $frame"
 echo "x12start: session on $display (x12 on $sock)$note"
 

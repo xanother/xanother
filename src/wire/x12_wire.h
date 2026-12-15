@@ -84,7 +84,7 @@ typedef struct {
     const char *str;
     uint32_t str_len;
     const uint8_t *array;
-    uint32_t array_len;
+    uint32_t array_len; // number of 32-bit elements, not byte length
 } x12_arg;
 
 enum x12_rc {

@@ -11,6 +11,7 @@
 // stays the input path.
 
 #include "source.h"
+#include "seat.h"
 
 #ifdef X12_HAVE_LIBINPUT
 
@@ -19,6 +20,8 @@
 #include <libinput.h>
 #include <libudev.h>
 #include <linux/input.h>
+#include "escape.h"
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -29,21 +32,26 @@
 
 static struct libinput *li;
 static struct udev *li_udev;
-static int li_running;
+static int li_running, opened;
+static struct x12_escape chord;
+static double scroll_fraction[2];
 
 static int open_restricted(const char *path, int flags, void *user) {
     (void)user;
-    int fd = open(path, flags | O_CLOEXEC);
+    int fd = x12_seat_input_open(path, flags);
     if (fd < 0) {
         fprintf(stderr, "x12-server: libinput cannot open %s: %s\n", path,
                 strerror(errno));
     }
+    if (fd < 0) return -EACCES;
+    opened++;
     return fd;
 }
 
 static void close_restricted(int fd, void *user) {
     (void)user;
-    close(fd);
+    opened--;
+    x12_seat_input_close(fd);
 }
 
 static const struct libinput_interface li_iface = {
@@ -76,6 +84,20 @@ int x12_libinput_start(void) {
     return libinput_get_fd(li) >= 0 ? 0 : -1;
 }
 
+int x12_input_devices(void) { return opened; }
+
+void x12_input_active(int active) {
+    if (!li) return;
+    if (!active && li_running) {
+        memset(&chord, 0, sizeof chord);
+        memset(scroll_fraction, 0, sizeof scroll_fraction);
+        libinput_suspend(li);
+        li_running = 0;
+    } else if (active && !li_running) {
+        li_running = libinput_resume(li) == 0;
+    }
+}
+
 int x12_libinput_fill(struct pollfd *pfds, int max) {
     if (!li || max < 1) {
         return 0;
@@ -90,9 +112,9 @@ int x12_libinput_fill(struct pollfd *pfds, int max) {
 // decoder starts it at the output center and this one shares the
 // behavior: relative devices carry no absolute notion of position
 static int centered;
-static int32_t px, py;
+static double px, py;
 
-static void push_rel_motion(double dx, double dy) {
+static void push_rel_motion(double dx, double dy, double raw_x, double raw_y) {
     if (!centered) {
         uint32_t w, h;
         x12_windows_output(&w, &h);
@@ -100,8 +122,8 @@ static void push_rel_motion(double dx, double dy) {
         py = (int32_t)(h / 2);
         centered = 1;
     }
-    px += (int32_t)dx;
-    py += (int32_t)dy;
+    px += dx;
+    py += dy;
     uint32_t w, h;
     x12_windows_output(&w, &h);
     if (px < 0) {
@@ -121,6 +143,9 @@ static void push_rel_motion(double dx, double dy) {
     e.kind = IN_MOTION;
     e.x = px;
     e.y = py;
+    e.dx = x12_delta_fixed(raw_x);
+    e.dy = x12_delta_fixed(raw_y);
+    e.relative = 1;
     x12_input_push(&e);
 }
 
@@ -163,6 +188,11 @@ static void push_button(uint32_t code, int pressed) {
 }
 
 static void push_key(uint32_t code, int pressed) {
+    if (getenv("X12_GDM_SESSION") && x12_escape_key(&chord, code, pressed)) {
+        fprintf(stderr, "seat: emergency exit from physical keyboard\n");
+        raise(SIGTERM);
+        return;
+    }
     struct x12_input_event e;
     memset(&e, 0, sizeof e);
     e.kind = IN_KEY;
@@ -179,7 +209,7 @@ static void push_key(uint32_t code, int pressed) {
 static uint32_t ax_vertical, ax_horizontal;
 static int ax_resolved;
 
-static void push_axis(struct libinput_event_pointer *p) {
+static void push_axis(struct libinput_event_pointer *p, enum libinput_event_type type) {
     if (!ax_resolved) {
         if (x12_input_enum("axis_kind", "vertical-scroll", &ax_vertical) !=
                 0 ||
@@ -189,31 +219,34 @@ static void push_axis(struct libinput_event_pointer *p) {
         }
         ax_resolved = 1;
     }
-    struct x12_input_event e;
-    memset(&e, 0, sizeof e);
-    e.kind = IN_AXIS;
-    if (libinput_event_pointer_has_axis(
-            p, LIBINPUT_POINTER_AXIS_SCROLL_VERTICAL)) {
-        double v = libinput_event_pointer_get_axis_value_discrete(
-            p, LIBINPUT_POINTER_AXIS_SCROLL_VERTICAL);
-        if (v == 0) {
-            return;
-        }
-        e.axis = ax_vertical;
-        e.value = (int32_t)(v * WHEEL_ONE);
-    } else if (libinput_event_pointer_has_axis(
-                   p, LIBINPUT_POINTER_AXIS_SCROLL_HORIZONTAL)) {
-        double v = libinput_event_pointer_get_axis_value_discrete(
-            p, LIBINPUT_POINTER_AXIS_SCROLL_HORIZONTAL);
-        if (v == 0) {
-            return;
-        }
-        e.axis = ax_horizontal;
-        e.value = (int32_t)(v * WHEEL_ONE);
-    } else {
-        return;
+    const enum libinput_pointer_axis axes[] = {
+        LIBINPUT_POINTER_AXIS_SCROLL_VERTICAL,
+        LIBINPUT_POINTER_AXIS_SCROLL_HORIZONTAL
+    };
+    for (int i = 0; i < 2; ++i) {
+        if (!libinput_event_pointer_has_axis(p, axes[i])) continue;
+#ifdef X12_HAVE_LIBINPUT_SCROLL_V120
+        double v = type == LIBINPUT_EVENT_POINTER_SCROLL_WHEEL
+            ? libinput_event_pointer_get_scroll_value_v120(p, axes[i]) / 120.0
+            : libinput_event_pointer_get_scroll_value(p, axes[i]) / 15.0;
+#else
+        (void)type;
+        enum libinput_pointer_axis_source source =
+            libinput_event_pointer_get_axis_source(p);
+        double v = source == LIBINPUT_POINTER_AXIS_SOURCE_WHEEL
+            ? libinput_event_pointer_get_axis_value_discrete(p, axes[i])
+            : libinput_event_pointer_get_axis_value(p, axes[i]) / 15.0;
+#endif
+        if (v > 64) v = 64;
+        if (v < -64) v = -64;
+        // Preserve the sum across samples that do not divide evenly into 24.8.
+        double scaled = v * WHEEL_ONE + scroll_fraction[i];
+        int32_t value = (int32_t)(scaled + (scaled < 0 ? -0.5 : 0.5));
+        scroll_fraction[i] = scaled - value;
+        struct x12_input_event e = {.kind = IN_AXIS,
+            .axis = i ? ax_horizontal : ax_vertical, .value = value};
+        if (e.value) x12_input_push(&e);
     }
-    x12_input_push(&e);
 }
 
 void x12_libinput_pump(const struct pollfd *pfds, int count) {
@@ -237,12 +270,17 @@ void x12_libinput_pump(const struct pollfd *pfds, int count) {
     while ((ev = libinput_get_event(li)) != NULL) {
         enum libinput_event_type t = libinput_event_get_type(ev);
         switch (t) {
+        case LIBINPUT_EVENT_DEVICE_REMOVED:
+            memset(&chord, 0, sizeof chord);
+            break;
         case LIBINPUT_EVENT_POINTER_MOTION: {
             struct libinput_event_pointer *p =
                 libinput_event_get_pointer_event(ev);
             if (p) {
                 push_rel_motion(libinput_event_pointer_get_dx(p),
-                                libinput_event_pointer_get_dy(p));
+                                libinput_event_pointer_get_dy(p),
+                                libinput_event_pointer_get_dx_unaccelerated(p),
+                                libinput_event_pointer_get_dy_unaccelerated(p));
             }
             break;
         }
@@ -264,11 +302,17 @@ void x12_libinput_pump(const struct pollfd *pfds, int count) {
             }
             break;
         }
+#ifdef X12_HAVE_LIBINPUT_SCROLL_V120
+        case LIBINPUT_EVENT_POINTER_SCROLL_WHEEL:
+        case LIBINPUT_EVENT_POINTER_SCROLL_FINGER:
+        case LIBINPUT_EVENT_POINTER_SCROLL_CONTINUOUS: {
+#else
         case LIBINPUT_EVENT_POINTER_AXIS: {
+#endif
             struct libinput_event_pointer *p =
                 libinput_event_get_pointer_event(ev);
             if (p) {
-                push_axis(p);
+                push_axis(p, libinput_event_get_type(ev));
             }
             break;
         }
@@ -290,6 +334,7 @@ void x12_libinput_pump(const struct pollfd *pfds, int count) {
 }
 
 void x12_libinput_stop(void) {
+    memset(scroll_fraction, 0, sizeof scroll_fraction);
     if (li) {
         libinput_unref(li);
         li = NULL;
@@ -302,6 +347,8 @@ void x12_libinput_stop(void) {
 }
 
 #else /* X12_HAVE_LIBINPUT */
+int x12_input_devices(void) { return 0; }
+void x12_input_active(int active) { (void)active; }
 
 int x12_libinput_start(void) {
     return -1;

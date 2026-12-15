@@ -23,6 +23,7 @@
 #include <sys/sysmacros.h>
 #include <sys/vt.h>
 #include <unistd.h>
+#include <time.h>
 
 #include <systemd/sd-bus.h>
 #include <xf86drm.h>
@@ -36,8 +37,10 @@ struct x12_seat {
     int got_master;  // drmSetMaster landed, the drops stay gated on it
     int paused;
     int controlled;
+    int managed;
     int tty_fd;
     int last_active;
+    uint64_t next_active_ms;
     uint32_t major, minor;
 
     sd_bus *bus;
@@ -80,12 +83,14 @@ static void seat_do_resume(struct x12_seat *s) {
     if (!s->paused) {
         return;
     }
-    if (s->fd >= 0) {
-        s->got_master = drmSetMaster(s->fd) == 0;
+    // logind reactivates the DRM file before sending ResumeDevice.
+    if (s->managed && (s->fd < 0 || !drmIsMaster(s->fd))) return;
+    if (s->fd >= 0 && s->own_fd) {
+        s->got_master = drmIsMaster(s->fd) || drmSetMaster(s->fd) == 0;
     }
     s->paused = 0;
     fprintf(stderr, "seat: device resumed, master %s\n",
-            s->got_master ? "set" : "still busy");
+            s->own_fd ? (s->got_master ? "set" : "still busy") : "logind");
     if (s->ops->on_resume) {
         s->ops->on_resume(s->ud, s->fd);
     }
@@ -103,7 +108,7 @@ static int on_pause_signal(sd_bus_message *m, void *ud, sd_bus_error *err) {
         return 0;
     }
     seat_do_pause(s);
-    // the pause is only complete once we say so
+    if (!type || strcmp(type, "pause") != 0) return 0;
     sd_bus_call_method(s->bus, "org.freedesktop.login1", s->path,
                        "org.freedesktop.login1.Session", "PauseDeviceComplete",
                        NULL, NULL, "uu", major, minor);
@@ -115,7 +120,7 @@ static int on_resume_signal(sd_bus_message *m, void *ud, sd_bus_error *err) {
     uint32_t major = 0, minor = 0;
     int fd = -1;
     (void)err;
-    if (sd_bus_message_read(m, "uh", &major, &minor, &fd) < 0) {
+    if (sd_bus_message_read(m, "uuh", &major, &minor, &fd) < 0) {
         return 0;
     }
     if (major != s->major || minor != s->minor || fd < 0) {
@@ -123,6 +128,7 @@ static int on_resume_signal(sd_bus_message *m, void *ud, sd_bus_error *err) {
     }
     // a taken fd replaces the old one, our own raw fd stays as it is
     // and just takes the master back
+    if (s->managed && !s->paused) return 0;
     if (!s->own_fd) {
         int fresh = fcntl(fd, F_DUPFD_CLOEXEC, 0);
         if (fresh >= 0) {
@@ -207,23 +213,16 @@ static int own_fd_open(struct x12_seat *s) {
                 strerror(errno));
         return -1;
     }
-    s->got_master = drmSetMaster(s->fd) == 0;
-    if (!s->got_master) {
-        fprintf(stderr,
-                "seat: drm master busy on %s, working without it: %s\n",
+    if (!drmIsMaster(s->fd) && drmSetMaster(s->fd) != 0) {
+        fprintf(stderr, "seat: cannot obtain DRM master on %s: %s. "
+                "Check the active VT and current display owner.\n",
                 s->node, strerror(errno));
-        // a stale master entry of a dead run drops away and the retry
-        // picks the device up right after
-        if (drmDropMaster(s->fd) == 0) {
-            s->got_master = drmSetMaster(s->fd) == 0;
-            if (s->got_master) {
-                fprintf(stderr, "seat: master acquired after drop\n");
-            }
-        }
+        close(s->fd);
+        s->fd = -1;
+        return -1;
     }
-    if (s->got_master) {
-        fprintf(stderr, "seat: raw open on %s, master set\n", s->node);
-    }
+    s->got_master = 1;
+    fprintf(stderr, "seat: raw open on %s, master set\n", s->node);
     return 0;
 }
 
@@ -234,7 +233,7 @@ static int logind_attach(struct x12_seat *s) {
     sd_bus_error err = SD_BUS_ERROR_NULL;
     sd_bus_message *m = NULL;
     const char *path = NULL;
-    int r, inactive = 0;
+    int r, inactive = 0, busy = 0;
 
     if (sd_bus_open_system(&s->bus) < 0) {
         fprintf(stderr, "seat: no system bus, raw open it is\n");
@@ -271,21 +270,33 @@ static int logind_attach(struct x12_seat *s) {
     }
 
     if (s->controlled) {
-        r = sd_bus_call_method(s->bus, "org.freedesktop.login1", s->path,
-                               "org.freedesktop.login1.Session", "TakeDevice",
-                               &err, &m, "uu", s->major, s->minor);
+        // A previous session may still be releasing the card during VT switch.
+        for (int attempt = 0; ; ++attempt) {
+            r = sd_bus_call_method(s->bus, "org.freedesktop.login1", s->path,
+                                   "org.freedesktop.login1.Session", "TakeDevice",
+                                   &err, &m, "uu", s->major, s->minor);
+            if (r != -EBUSY || attempt == (s->managed ? 32 : 12)) break;
+            if (!attempt) fprintf(stderr, "seat: %s busy, waiting for DRM master\n", s->node);
+            sd_bus_error_free(&err);
+            m = sd_bus_message_unref(m);
+            usleep(250000);
+        }
         if (r < 0) {
+            if (r == -EBUSY) {
+                fprintf(stderr, "seat: DRM master busy on %s after retries. Check the active VT and any kmscon owner.\n", s->node);
+                busy = 1;
+                goto fail;
+            }
             fprintf(stderr, "seat: takedevice refused: %s\n", err.message);
             sd_bus_error_free(&err);
             err = SD_BUS_ERROR_NULL;
         } else {
             int raw = -1;
-            sd_bus_message_read(m, "hb", &raw, &inactive);
+            // The borrowed fd expires with the reply.
+            if (sd_bus_message_read(m, "hb", &raw, &inactive) > 0 && raw >= 0)
+                s->fd = fcntl(raw, F_DUPFD_CLOEXEC, 0);
             sd_bus_message_unref(m);
             m = NULL;
-            if (raw >= 0) {
-                s->fd = fcntl(raw, F_DUPFD_CLOEXEC, 0);
-            }
             if (s->fd >= 0) {
                 s->paused = inactive ? 1 : 0;
                 fprintf(stderr, "seat: session %s holds drm %u:%u\n", s->path,
@@ -307,6 +318,7 @@ static int logind_attach(struct x12_seat *s) {
             }
         }
     }
+    if (s->managed && (s->fd < 0 || !s->controlled)) goto fail;
     if (s->fd < 0 && own_fd_open(s) != 0) {
         goto fail;
     }
@@ -319,12 +331,17 @@ static int logind_attach(struct x12_seat *s) {
              "type='signal',sender='org.freedesktop.login1',path='%s',"
              "interface='org.freedesktop.login1.Session',member='PauseDevice'",
              s->path);
-    sd_bus_add_match(s->bus, &s->pause_slot, match, on_pause_signal, s);
+    if (sd_bus_add_match(s->bus, &s->pause_slot, match, on_pause_signal, s) < 0 && s->managed) goto fail;
     snprintf(match, sizeof match,
              "type='signal',sender='org.freedesktop.login1',path='%s',"
              "interface='org.freedesktop.login1.Session',member='ResumeDevice'",
              s->path);
-    sd_bus_add_match(s->bus, &s->resume_slot, match, on_resume_signal, s);
+    if (sd_bus_add_match(s->bus, &s->resume_slot, match, on_resume_signal, s) < 0 && s->managed) goto fail;
+    // Keep GDM's session type. X11 is advertised only to Xx12 clients.
+    if (s->managed) {
+        sd_bus_error_free(&err);
+        return 0;
+    }
 
     // register the session type so loginctl shows a real x session.
     // best effort: older logind refuses the switch and that is fine
@@ -343,11 +360,59 @@ fail:
                            NULL, NULL, NULL);
         s->controlled = 0;
     }
+    if (s->fd >= 0) {
+        close(s->fd);
+        s->fd = -1;
+    }
+    s->pause_slot = sd_bus_slot_unref(s->pause_slot);
+    s->resume_slot = sd_bus_slot_unref(s->resume_slot);
     free(s->path);
     s->path = NULL;
     sd_bus_unref(s->bus);
     s->bus = NULL;
+    return busy ? -EBUSY : -1;
+}
+
+// The server owns one seat. Share the same logind controller for libinput.
+static struct x12_seat *input_seat;
+
+int x12_seat_input_open(const char *path, int flags) {
+    struct x12_seat *s = input_seat;
+    if (!s || !s->controlled) return open(path, flags | O_CLOEXEC);
+    struct stat st;
+    if (s->paused || stat(path, &st) || !S_ISCHR(st.st_mode) || major(st.st_rdev) != 13) {
+        errno = EACCES;
+        return -1;
+    }
+    sd_bus_message *reply = NULL;
+    int r = sd_bus_call_method(s->bus, "org.freedesktop.login1", s->path,
+                               "org.freedesktop.login1.Session", "TakeDevice",
+                               NULL, &reply, "uu", major(st.st_rdev), minor(st.st_rdev));
+    int fd = -1, raw = -1, paused = 0;
+    if (r >= 0 && sd_bus_message_read(reply, "hb", &raw, &paused) > 0 && !paused)
+        fd = fcntl(raw, F_DUPFD_CLOEXEC, 0);
+    sd_bus_message_unref(reply);
+    if (fd >= 0) {
+        int old = fcntl(fd, F_GETFL);
+        if (old >= 0 && fcntl(fd, F_SETFL, old | (flags & O_NONBLOCK)) == 0) return fd;
+        close(fd);
+    }
+    if (r >= 0)
+        sd_bus_call_method(s->bus, "org.freedesktop.login1", s->path,
+                           "org.freedesktop.login1.Session", "ReleaseDevice",
+                           NULL, NULL, "uu", major(st.st_rdev), minor(st.st_rdev));
+    errno = r < 0 ? -r : EACCES;
     return -1;
+}
+
+void x12_seat_input_close(int fd) {
+    struct x12_seat *s = input_seat;
+    struct stat st;
+    if (s && s->controlled && !fstat(fd, &st))
+        sd_bus_call_method(s->bus, "org.freedesktop.login1", s->path,
+                           "org.freedesktop.login1.Session", "ReleaseDevice",
+                           NULL, NULL, "uu", major(st.st_rdev), minor(st.st_rdev));
+    close(fd);
 }
 
 int x12_seat_open(struct x12_seat **out, const char *node,
@@ -360,6 +425,7 @@ int x12_seat_open(struct x12_seat **out, const char *node,
     s->ops = ops;
     s->ud = ud;
     s->node = node;
+    s->managed = getenv("X12_GDM_SESSION") != NULL;
     s->fd = -1;
     s->tty_fd = -1;
     s->last_active = -1;
@@ -371,7 +437,13 @@ int x12_seat_open(struct x12_seat **out, const char *node,
     s->major = major(st.st_rdev);
     s->minor = minor(st.st_rdev);
 
-    if (logind_attach(s) != 0) {
+    int status = logind_attach(s);
+    if (status == -EBUSY || (status != 0 && s->managed)) {
+        if (s->managed) fprintf(stderr, "seat: GDM requires a logind device on the active VT\n");
+        free(s);
+        return -1;
+    }
+    if (status != 0) {
         // no session, no bus, or logind said no: the root console and
         // container path opens the node itself and claims the master
         if (own_fd_open(s) != 0) {
@@ -380,6 +452,7 @@ int x12_seat_open(struct x12_seat **out, const char *node,
         }
         vt_attach(s);
     }
+    input_seat = s;
     *out = s;
     return 0;
 }
@@ -407,10 +480,21 @@ void x12_seat_pump(struct x12_seat *s) {
     // the handlers do the work, one drain empties the queue
     while (sd_bus_process(s->bus, NULL) > 0) {
     }
-    poll_active(s);
+    // Managed seats receive PauseDevice/ResumeDevice. A blocking Active
+    // query per frame stalls the render loop and can resume the old fd.
+    if (!s->managed) {
+        struct timespec t;
+        if (clock_gettime(CLOCK_MONOTONIC,&t)) return;
+        uint64_t now=(uint64_t)t.tv_sec*1000 + t.tv_nsec/1000000;
+        if (now >= s->next_active_ms) {
+            s->next_active_ms=now+100;
+            poll_active(s);
+        }
+    }
 }
 
 void x12_seat_close(struct x12_seat *s) {
+    if (s == input_seat) input_seat = NULL;
     if (!s) {
         return;
     }

@@ -22,6 +22,7 @@
 #include <unistd.h>
 #include <fcntl.h>
 #include <dirent.h>
+#include <limits.h>
 #include <sys/stat.h>
 
 #include <epoxy/gl.h>
@@ -36,11 +37,8 @@
 #include "glamor_priv.h"
 #include "glamor_context.h"
 #include "dri3.h"
+#include "x12-dri3.h"
 #include "x12-glamor.h"
-
-// the egl display handle lives in the glamor glue, the header stays
-// free of egl types for the non egl build units
-extern EGLDisplay x12_glamor_display(void);
 
 // 'XR24' and 'AR24', the two formats the chain speaks, the fourcc
 // follows the pixmap depth
@@ -54,15 +52,8 @@ extern EGLDisplay x12_glamor_display(void);
 static Bool dri3_active;
 static int device_fd = -1;
 
-// the egl image backs the pixmap texture, both die with the pixmap
-#define X12_DRI3_IMAGES 128
-static struct {
-    PixmapPtr pixmap;
-    EGLImageKHR image;
-} images[X12_DRI3_IMAGES];
-
 static CloseScreenProcPtr saved_close_screen;
-static DestroyPixmapProcPtr saved_destroy_pixmap;
+
 
 static EGLImageKHR
 x12Dri3ImageFromDmabuf(CARD8 depth, int fd, uint32_t w, uint32_t h,
@@ -80,31 +71,13 @@ x12Dri3ImageFromDmabuf(CARD8 depth, int fd, uint32_t w, uint32_t h,
         EGL_DMA_BUF_PLANE0_MODIFIER_HI_EXT, (EGLint) (modifier >> 32),
         EGL_NONE,
     };
+    if (modifier == 0x00ffffffffffffffULL ||
+        !epoxy_has_egl_extension(x12_glamor_display(), "EGL_EXT_image_dma_buf_import_modifiers")) {
+        if (modifier && modifier != 0x00ffffffffffffffULL) return EGL_NO_IMAGE_KHR;
+        attrs[12] = EGL_NONE;
+    }
     return eglCreateImageKHR(x12_glamor_display(), EGL_NO_CONTEXT,
                              EGL_LINUX_DMA_BUF_EXT, NULL, attrs);
-}
-
-static void
-x12Dri3ImageRelease(PixmapPtr pixmap)
-{
-    for (int i = 0; i < X12_DRI3_IMAGES; i++) {
-        if (images[i].pixmap == pixmap) {
-            eglDestroyImageKHR(x12_glamor_display(), images[i].image);
-            images[i].pixmap = NULL;
-            images[i].image = EGL_NO_IMAGE_KHR;
-        }
-    }
-}
-
-static Bool
-x12Dri3DestroyPixmap(PixmapPtr pixmap)
-{
-    ScreenPtr pScreen = pixmap->drawable.pScreen;
-    x12Dri3ImageRelease(pixmap);
-    pScreen->DestroyPixmap = saved_destroy_pixmap;
-    Bool ret = pScreen->DestroyPixmap(pixmap);
-    pScreen->DestroyPixmap = x12Dri3DestroyPixmap;
-    return ret;
 }
 
 // the texture creation mirrors the glamor egl glue: one gl texture
@@ -118,11 +91,10 @@ x12Dri3PixmapFromFds(ScreenPtr screen, CARD8 num_fds, const int *fds,
     if (!dri3_active || num_fds != 1 ||
         (depth != 24 && depth != 32) || width == 0 || height == 0 ||
         bpp != BitsPerPixel(depth) ||
+        strides[0] > INT32_MAX || offsets[0] > INT32_MAX ||
         strides[0] < width * (CARD32)bpp / 8) {
         return NULL;
     }
-    struct glamor_screen_private *glamor_priv =
-        glamor_get_screen_private(screen);
     // the pixmap carries the real client geometry: the fbo the
     // texture attaches to sizes itself from the pixmap header and the
     // zero sized header every present copy used to run against turned
@@ -138,6 +110,10 @@ x12Dri3PixmapFromFds(ScreenPtr screen, CARD8 num_fds, const int *fds,
                                                offsets[0],
                                                (uint64_t) modifier);
     if (image == EGL_NO_IMAGE_KHR) {
+        static unsigned failures;
+        if (failures++ < 8)
+            ErrorF("Xx12: DRI3 import failed depth=%u size=%ux%u modifier=%016llx EGL=%x\n",
+                   depth, width, height, (unsigned long long)modifier, eglGetError());
         screen->DestroyPixmap(pixmap);
         return NULL;
     }
@@ -146,7 +122,15 @@ x12Dri3PixmapFromFds(ScreenPtr screen, CARD8 num_fds, const int *fds,
     glBindTexture(GL_TEXTURE_2D, texture);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    glGetError();
     glEGLImageTargetTexture2DOES(GL_TEXTURE_2D, image);
+    if (glGetError() != GL_NO_ERROR) {
+        glBindTexture(GL_TEXTURE_2D, 0);
+        glDeleteTextures(1, &texture);
+        eglDestroyImageKHR(x12_glamor_display(), image);
+        screen->DestroyPixmap(pixmap);
+        return NULL;
+    }
     glBindTexture(GL_TEXTURE_2D, 0);
 
     if (!glamor_set_pixmap_texture(pixmap, texture)) {
@@ -156,23 +140,9 @@ x12Dri3PixmapFromFds(ScreenPtr screen, CARD8 num_fds, const int *fds,
         return NULL;
     }
     glamor_set_pixmap_type(pixmap, GLAMOR_TEXTURE_DRM);
-    int slot = -1;
-    for (int i = 0; i < X12_DRI3_IMAGES; i++) {
-        if (!images[i].pixmap) {
-            slot = i;
-            break;
-        }
-    }
-    if (slot < 0) {
-        // an untracked image never dies with its pixmap, refuse the
-        // import instead of leaking it past the table
-        eglDestroyImageKHR(x12_glamor_display(), image);
-        screen->DestroyPixmap(pixmap);
-        return NULL;
-    }
-    images[slot].pixmap = pixmap;
-    images[slot].image = image;
-    (void) glamor_priv;
+    // GL retains the image storage as an EGLImage sibling until the
+    // texture dies. Drop the EGL handle now, with no global slot limit.
+    eglDestroyImageKHR(x12_glamor_display(), image);
     return pixmap;
 }
 
@@ -218,6 +188,36 @@ x12Dri3GetModifiers(ScreenPtr screen, uint32_t format,
         *modifiers = NULL;
         return 1;
     }
+    EGLDisplay d = x12_glamor_display();
+    EGLint n = 0;
+    if (d && epoxy_has_egl_extension(d, "EGL_EXT_image_dma_buf_import_modifiers") &&
+        eglQueryDmaBufModifiersEXT(d, format, 0, NULL, NULL, &n) && n > 0 && n <= 1024) {
+        EGLuint64KHR *layouts = calloc(n, sizeof *layouts);
+        EGLBoolean *external = calloc(n, sizeof *external);
+        uint64_t *out = calloc(n, sizeof *out);
+        EGLint got = 0;
+        int count = 0;
+        if (layouts && external && out &&
+            eglQueryDmaBufModifiersEXT(d, format, n, layouts, external, &got)) {
+            for (int i = 0; i < got && i < n; i++) {
+                if (!external[i] && x12_glamor_single_plane(format, layouts[i]))
+                    out[count++] = layouts[i];
+            }
+        }
+        free(layouts);
+        free(external);
+        if (count) {
+            *num_modifiers = count;
+            *modifiers = out;
+            return 1;
+        }
+        free(out);
+        if (got > 0) {
+            *num_modifiers = 0;
+            *modifiers = NULL;
+            return 1;
+        }
+    }
     uint64_t *mods = malloc(sizeof(uint64_t));
     if (!mods) {
         return 0;
@@ -236,19 +236,55 @@ x12Dri3GetDrawableModifiers(DrawablePtr draw, uint32_t format,
                                modifiers);
 }
 
-// finds the render node of the gpu that owns the screen texture: the
-// screen dmabuf is imported into every render node and the one that
-// accepts it shares the memory, so client rendering and the compositing
-// read stay on the same device without a cross gpu pass
+// A dup shares the DRM file and its GEM handle namespace with every
+// other client. Reopen the verified render node independently per Open.
+static int
+open_render_client(int *fd)
+{
+    char path[64];
+    struct stat expected, actual;
+    if (device_fd < 0 || fstat(device_fd, &expected) || !S_ISCHR(expected.st_mode))
+        return BadMatch;
+    snprintf(path, sizeof(path), "/proc/self/fd/%d", device_fd);
+    int fresh = open(path, O_RDWR | O_CLOEXEC);
+    if (fresh < 0 || fstat(fresh, &actual) ||
+        expected.st_rdev != actual.st_rdev || drmGetNodeTypeFromFd(fresh) != DRM_NODE_RENDER) {
+        if (fresh >= 0) close(fresh);
+        ErrorF("Xx12: DRI3 render node reopen failed\n");
+        return BadMatch;
+    }
+    *fd = fresh;
+    return Success;
+}
+
 static int
 x12Dri3OpenClient(ClientPtr client, ScreenPtr screen,
                   RRProviderPtr provider, int *fd)
 {
     (void) client;
     (void) provider;
-    if (device_fd >= 0) {
-        *fd = dup(device_fd);
-        return *fd >= 0 ? Success : BadMatch;
+    if (device_fd >= 0) return open_render_client(fd);
+    // GDM has already chosen the pair. Validate the association through
+    // libdrm instead of requiring a screen texture export for discovery.
+    const char *selected = getenv("X12_BRIDGE_RENDER_NODE");
+    const char *card = x12_glamor_card();
+    if (selected && *selected) {
+        if (!card || strncmp(selected,"/dev/dri/renderD",16) ||
+            !selected[16] || selected[16+strspn(selected+16,"0123456789")]) return BadMatch;
+        int rfd = open(selected, O_RDWR | O_CLOEXEC | O_NOFOLLOW);
+        if (rfd < 0) return BadMatch;
+        char *primary = drmGetPrimaryDeviceNameFromFd(rfd);
+        int match = primary && !strcmp(primary,card) &&
+                    drmGetNodeTypeFromFd(rfd) == DRM_NODE_RENDER;
+        free(primary);
+        if (!match) {
+            close(rfd);
+            ErrorF("Xx12: DRI3 render node does not match %s\n", card);
+            return BadMatch;
+        }
+        device_fd = rfd;
+        ErrorF("Xx12: dri3 verified card=%s render=%s independent opens\n",card,selected);
+        return open_render_client(fd);
     }
     int dfd;
     uint32_t stride, w, h;
@@ -256,7 +292,6 @@ x12Dri3OpenClient(ClientPtr client, ScreenPtr screen,
     if (!x12_glamor_export_screen(screen, &dfd, &stride, &modifier, &w, &h)) {
         return BadMatch;
     }
-    const char *card = x12_glamor_card();
     if (card) {
         // the render node of the glamor card: its primary device
         // name must be the card the egl display rides, the screen
@@ -268,7 +303,7 @@ x12Dri3OpenClient(ClientPtr client, ScreenPtr screen,
                 if (strncmp(cde->d_name, "renderD", 7) != 0) {
                     continue;
                 }
-                char path[80];
+                char path[PATH_MAX];
                 snprintf(path, sizeof path, "/dev/dri/%s", cde->d_name);
                 int rfd = open(path, O_RDWR | O_CLOEXEC);
                 if (rfd < 0) {
@@ -289,12 +324,11 @@ x12Dri3OpenClient(ClientPtr client, ScreenPtr screen,
                 struct drm_gem_close gc = { .handle = handle };
                 drmIoctl(rfd, DRM_IOCTL_GEM_CLOSE, &gc);
                 device_fd = rfd;
-                *fd = dup(device_fd);
                 closedir(cdir);
                 close(dfd);
                 ErrorF("Xx12: dri3 device probed, clients render on %s\n",
                        path);
-                return *fd >= 0 ? Success : BadMatch;
+                return open_render_client(fd);
             }
             closedir(cdir);
         }
@@ -311,7 +345,7 @@ x12Dri3OpenClient(ClientPtr client, ScreenPtr screen,
         if (strncmp(de->d_name, "renderD", 7) != 0) {
             continue;
         }
-        char path[80];
+        char path[PATH_MAX];
         snprintf(path, sizeof path, "/dev/dri/%s", de->d_name);
         int rfd = open(path, O_RDWR | O_CLOEXEC);
         if (rfd < 0) {
@@ -324,11 +358,10 @@ x12Dri3OpenClient(ClientPtr client, ScreenPtr screen,
             struct drm_gem_close gc = { .handle = handle };
             drmIoctl(rfd, DRM_IOCTL_GEM_CLOSE, &gc);
             device_fd = rfd;
-            *fd = dup(device_fd);
             closedir(dir);
             close(dfd);
             ErrorF("Xx12: dri3 device probed, clients render on %s\n", path);
-            return *fd >= 0 ? Success : BadMatch;
+            return open_render_client(fd);
         }
         close(rfd);
     }
@@ -402,8 +435,6 @@ x12_dri3_init(ScreenPtr pScreen)
     }
     saved_close_screen = pScreen->CloseScreen;
     pScreen->CloseScreen = x12Dri3CloseScreen;
-    saved_destroy_pixmap = pScreen->DestroyPixmap;
-    pScreen->DestroyPixmap = x12Dri3DestroyPixmap;
     dri3_active = TRUE;
     ErrorF("Xx12: dri3 ready, buffers ride in as dmabufs\n");
     return 1;

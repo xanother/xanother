@@ -32,11 +32,19 @@ enum x12_input_kind {
 struct x12_input_event {
     enum x12_input_kind kind;
     int32_t x, y;        // motion, global coordinates
+    int32_t dx, dy;      // unaccelerated motion in fixed24p8
+    int relative;
     uint32_t code;       // button index or key code
     uint32_t pressed;    // 1 pressed, 0 released
     uint32_t axis;       // axis_kind enum value, see x12_pointer
     int32_t value;       // axis scroll in fixed24p8, positive is down/right
 };
+
+static inline int32_t x12_delta_fixed(double delta) {
+    if (delta >= INT32_MAX / 256.0) return INT32_MAX;
+    if (delta <= INT32_MIN / 256.0) return INT32_MIN;
+    return (int32_t)(delta * 256.0);
+}
 
 void x12_input_push(const struct x12_input_event *e);
 

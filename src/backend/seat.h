@@ -12,6 +12,8 @@
 // arrived to rebuild on
 
 struct x12_seat;
+int x12_seat_input_open(const char *path, int flags);
+void x12_seat_input_close(int fd);
 
 struct x12_seat_ops {
     // the master is gone, drop the per-fd state before returning

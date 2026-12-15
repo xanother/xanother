@@ -30,9 +30,9 @@ void x12_windows_init(void);
 void x12_windows_set_output(uint32_t w, uint32_t h);
 void x12_windows_output(uint32_t *w, uint32_t *h);
 
-// stack changes repaint whole frames, the pass takes the flag once
-int x12_windows_take_dirty(void);
-void x12_windows_force_dirty(void);
+// Geometry changes report the first and last position of each view.
+typedef void (*x12_damage_fn)(int64_t, int64_t, uint32_t, uint32_t);
+int x12_windows_take_dirty(x12_damage_fn damage);
 
 int x12_windows_count(void);
 const struct x12_winview *x12_windows_at(int i);

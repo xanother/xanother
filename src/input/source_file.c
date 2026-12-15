@@ -20,7 +20,8 @@ struct file_src {
     int fd;
     char path[256];
     // a read may split lines anywhere, the tail waits here for the rest
-    char acc[1024];
+    char acc[4096];
+    int dropping;
     size_t acc_len;
 };
 
@@ -34,6 +35,7 @@ int x12_input_file_open(const char *path) {
     strcpy(file_src.path, path);
     file_src.fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
     file_src.acc_len = 0;
+    file_src.dropping = 0;
     return file_src.fd < 0 ? -1 : 0;
 }
 
@@ -87,46 +89,42 @@ static void push_line(char *line) {
     x12_input_push(&e);
 }
 
-static void parse_buffer(void) {
-    size_t start = 0;
-    for (size_t i = 0; i < file_src.acc_len; i++) {
-        if (file_src.acc[i] != '\n') {
-            continue;
+static void accept_bytes(const char *buf, size_t count) {
+    for (size_t i=0; i<count; i++) {
+        if (buf[i]=='\n') {
+            file_src.acc[file_src.acc_len]=0;
+            if (!file_src.dropping && file_src.acc_len && file_src.acc[0]!='#')
+                push_line(file_src.acc);
+            file_src.acc_len=0;
+            file_src.dropping=0;
+        } else if (!file_src.dropping) {
+            if (!buf[i] || file_src.acc_len == sizeof file_src.acc-1) {
+                fprintf(stderr,"x12-server: invalid or oversized input line, dropping\n");
+                file_src.dropping=1;
+                file_src.acc_len=0;
+            } else file_src.acc[file_src.acc_len++]=buf[i];
         }
-        file_src.acc[i] = 0;
-        if (start < i && file_src.acc[start] != '#') {
-            push_line(file_src.acc + start);
-        }
-        start = i + 1;
     }
-    file_src.acc_len -= start;
-    memmove(file_src.acc, file_src.acc + start, file_src.acc_len);
 }
 
 void x12_input_file_pump(const struct pollfd *pfds, int count) {
-    for (int i = 0; i < count; i++) {
-        if (pfds[i].fd != file_src.fd ||
-            !(pfds[i].revents & (POLLIN | POLLHUP))) {
-            continue;
-        }
-        while (file_src.acc_len < sizeof file_src.acc - 1) {
-            ssize_t n = read(file_src.fd,
-                             file_src.acc + file_src.acc_len,
-                             sizeof file_src.acc - 1 - file_src.acc_len);
-            if (n > 0) {
-                file_src.acc_len += (size_t)n;
+    for (int i=0; i<count; i++) {
+        if (pfds[i].fd!=file_src.fd || !(pfds[i].revents & (POLLIN|POLLHUP))) continue;
+        char buf[4096];
+        // Bound time per turn even if the writer never stops.
+        for (int batch=0; batch<16; batch++) {
+            ssize_t n=read(file_src.fd,buf,sizeof buf);
+            if (n>0) {
+                accept_bytes(buf,(size_t)n);
                 continue;
             }
-            if (n == 0) {
-                // the writer went away, keep listening for the next one
+            if (!n) {
                 close(file_src.fd);
-                file_src.fd = open(file_src.path,
-                                   O_RDONLY | O_NONBLOCK | O_CLOEXEC);
-                file_src.acc_len = 0;
+                file_src.fd=open(file_src.path,O_RDONLY|O_NONBLOCK|O_CLOEXEC);
+                file_src.acc_len=0;
+                file_src.dropping=0;
             }
             break;
         }
-        file_src.acc[file_src.acc_len] = 0;
-        parse_buffer();
     }
 }

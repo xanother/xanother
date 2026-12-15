@@ -76,6 +76,7 @@ struct x12_buffer_state {
 // earned it, never to whatever the surface shows later
 struct x12_retire {
     uint32_t buffer_id;  // 0 = the frame carried no buffer
+    int gpu_read;        // fence is a server-generated completion fd
     int fence;           // sync_file fd, -1 = always ready
     uint32_t cbs[X12_MAX_CBS];
     uint8_t n_cbs;
@@ -94,6 +95,7 @@ struct x12_retire {
 };
 
 struct x12_surface_state {
+    uint64_t content_serial;  // unique across connections and reused object ids
     // pending state gathers between commits and lands atomically
     struct x12_bufref pending;
     int has_pending;
@@ -113,6 +115,7 @@ struct x12_surface_state {
     struct x12_rect current_damage[X12_MAX_DAMAGE];
     int n_current_damage;
     uint32_t current_scale, current_transform, current_sync;
+    int gpu_read; // after acquire, fence may guard an asynchronous GPU read
     int fence;  // guard of the current frame, -1 = none
     uint32_t current_cbs[X12_MAX_CBS];
     uint8_t n_current_cbs;

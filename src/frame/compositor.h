@@ -14,6 +14,8 @@
 // owns the canvas and is the only writer of what is on screen
 
 // sizes the canvas, called once the backend reports its geometry
+int x12_comp_wait_fd(void);
+void x12_comp_shutdown(void);
 void x12_comp_set_size(uint32_t w, uint32_t h);
 
 // forces the next pass to repaint everything, unmap, destroy and later

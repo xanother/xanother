@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=X12 (Xfce, GPU)
+Comment=Xfce on X12 with GPU rendering and direct DRM/KMS output
+Comment[ru]=Xfce через X12 с рендерингом на GPU и выводом DRM/KMS
+Exec=/usr/local/libexec/xanother-x12/x12-session --gdm
+TryExec=/usr/local/libexec/xanother-x12/x12-session

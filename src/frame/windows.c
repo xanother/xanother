@@ -15,6 +15,7 @@ static struct x12_winview views[X12_MAX_VIEWS];
 static int n_views;
 static uint32_t out_w, out_h;
 static int dirty;
+static struct x12_winview before[X12_MAX_VIEWS];
 
 void x12_windows_init(void) {
     memset(views, 0, sizeof views);
@@ -36,14 +37,20 @@ static void mark_dirty(void) {
     dirty = 1;
 }
 
-int x12_windows_take_dirty(void) {
+int x12_windows_take_dirty(x12_damage_fn damage) {
+    // Structural changes invalidate indices and already force a full paint.
+    if (!dirty) {
+        for (int i = 0; i < n_views; i++) {
+            const struct x12_winview *a = &before[i], *b = &views[i];
+            if (!a->used) continue;
+            damage(a->x, a->y, a->width, a->height);
+            damage(b->x, b->y, b->width, b->height);
+        }
+    }
+    memset(before, 0, sizeof before);
     int d = dirty;
     dirty = 0;
     return d;
-}
-
-void x12_windows_force_dirty(void) {
-    dirty = 1;
 }
 
 int x12_windows_count(void) {
@@ -155,6 +162,7 @@ void x12_windows_update(int idx, int32_t x, int32_t y, uint32_t w,
     if (v->x == x && v->y == y && v->width == w && v->height == h) {
         return;
     }
+    if (!dirty && !before[idx].used) before[idx] = *v;
     v->x = x;
     v->y = y;
     v->width = w;
@@ -167,7 +175,6 @@ void x12_windows_update(int idx, int32_t x, int32_t y, uint32_t w,
     if (h > v->nat_h) {
         v->nat_h = h;
     }
-    mark_dirty();
 }
 
 void x12_windows_place_toplevel(int32_t *x, int32_t *y) {

@@ -64,7 +64,28 @@ void x12_input_set_grab(struct x12_conn *c, uint32_t surface_id) {
     has_grab = 1;
 }
 
+static int32_t sum_delta(int32_t a, int32_t b) {
+    int64_t sum = (int64_t)a + b;
+    if (sum > INT32_MAX) return INT32_MAX;
+    if (sum < INT32_MIN) return INT32_MIN;
+    return (int32_t)sum;
+}
+
 void x12_input_push(const struct x12_input_event *e) {
+    // Under pressure keep the newest absolute position in a motion burst.
+    // Never merge across a key, button or wheel event.
+    size_t used = (q_tail + IN_QUEUE_CAP - q_head) % IN_QUEUE_CAP;
+    size_t last = (q_tail + IN_QUEUE_CAP - 1) % IN_QUEUE_CAP;
+    if (used >= IN_QUEUE_CAP / 2 && e->kind == IN_MOTION &&
+        queue[last].kind == IN_MOTION && queue[last].relative == e->relative) {
+        struct x12_input_event latest = *e;
+        if (e->relative) {
+            latest.dx = sum_delta(queue[last].dx, e->dx);
+            latest.dy = sum_delta(queue[last].dy, e->dy);
+        }
+        queue[last] = latest;
+        return;
+    }
     size_t next = (q_tail + 1) % IN_QUEUE_CAP;
     if (next == q_head) {
         // queue full means the host is flooding, drop the newest event
@@ -237,18 +258,23 @@ static void send_hover_transition(struct x12_target new_t) {
     has_hover = has_new;
 }
 
-static void send_pointer_motion(const struct x12_target *t) {
+static void send_pointer_motion(const struct x12_target *t, const struct x12_input_event *e) {
     int idx = x12_windows_find(t->client, t->surface_id);
     if (idx < 0) {
         return;
     }
     const struct x12_winview *v = x12_windows_at(idx);
-    x12_arg motion[3] = {
+    x12_arg motion[5] = {
         { .u64 = v->surface_id },
         { .i64 = (int64_t)(ptr_x - v->x) * FIXED_ONE },
         { .i64 = (int64_t)(ptr_y - v->y) * FIXED_ONE },
+        { .i64 = e->dx },
+        { .i64 = e->dy },
     };
-    send_pointer(t, "motion", motion, 3);
+    if (e->relative && t->client->pointer_relative_motion)
+        send_pointer(t, "motion_relative", motion, 5);
+    else
+        send_pointer(t, "motion", motion, 3);
 }
 
 // keyboard focus moves to the toplevel under the press, popups keep the
@@ -308,20 +334,20 @@ static void dismiss_popup(const struct x12_target *t) {
     (void)v;
 }
 
-static void route_motion(int32_t x, int32_t y) {
-    ptr_x = x;
-    ptr_y = y;
+static void route_motion(const struct x12_input_event *e) {
+    ptr_x = e->x;
+    ptr_y = e->y;
     if (has_grab) {
         // a grab holds the pointer even outside the popup bounds, local
         // coordinates may go negative and that is valid fixed24p8
         send_hover_transition(grab_t);
-        send_pointer_motion(&grab_t);
+        send_pointer_motion(&grab_t, e);
         return;
     }
-    struct x12_target t = target_at(x, y);
+    struct x12_target t = target_at(ptr_x, ptr_y);
     send_hover_transition(t);
     if (t.client) {
-        send_pointer_motion(&t);
+        send_pointer_motion(&t, e);
     }
 }
 
@@ -380,11 +406,11 @@ static void route_key(uint32_t key, uint32_t pressed) {
     track_modifiers(key, pressed);
 }
 
-// discrete wheel steps carry the axis event and an immediate frame, the
-// frame delimits the scroll group so clients may act after it. a smooth
-// scrolling source would emit axis_stop, a notched wheel never does
+// A surface can change under a stationary pointer. Send the new enter
+// (including its coordinates) before the axis event.
 static void route_axis(uint32_t axis, int32_t value) {
     struct x12_target t = has_grab ? grab_t : target_at(ptr_x, ptr_y);
+    send_hover_transition(t);
     if (!t.client) {
         return;
     }
@@ -416,7 +442,7 @@ void x12_input_dispatch(void) {
     while (pop(&e)) {
         switch (e.kind) {
         case IN_MOTION:
-            route_motion(e.x, e.y);
+            route_motion(&e);
             break;
         case IN_BUTTON:
             route_button(e.code, e.pressed);

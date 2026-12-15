@@ -6,6 +6,8 @@
 // file owns no protocol logic
 
 #include <errno.h>
+#include <glob.h>
+#include <limits.h>
 #include <poll.h>
 #include <signal.h>
 #include <stdio.h>
@@ -68,8 +70,8 @@ static void sync_outputs(struct x12_conn *conns, size_t n) {
     struct x12_output_event ev;
     int changed = 0;
     while (x12_backend->output_poll && x12_backend->output_poll(&ev)) {
-        changed = 1;
         if (ev.kind == X12_OUTPUT_REMOVED) {
+            changed = 1;
             x12_output_drop(ev.out);
             x12_output_removed(ev.out);
             continue;
@@ -77,6 +79,10 @@ static void sync_outputs(struct x12_conn *conns, size_t n) {
         struct x12_out_info oi;
         struct x12_output_desc d;
         if (x12_backend->output_info(ev.out, &oi)) {
+            struct x12_output_desc before;
+            if (!x12_output_describe(ev.out, &before) || before.w != oi.width ||
+                before.h != oi.height || before.x != oi.x || before.y != oi.y)
+                changed = 1;
             memset(&d, 0, sizeof d);
             snprintf(d.name, sizeof d.name, "%s",
                      oi.name ? oi.name : "X12");
@@ -92,7 +98,7 @@ static void sync_outputs(struct x12_conn *conns, size_t n) {
         // the bindings that survived hear the screen is back and every
         // connection up now learns the instance for fresh binds
         x12_output_refresh(ev.out);
-        for (size_t i = 0; i < n; i++) {
+        for (size_t i = 0; ev.kind == X12_OUTPUT_ADDED && i < n; i++) {
             if (conns[i].fd >= 0 && !conns[i].dead) {
                 x12_announce_output(&conns[i], (uint32_t)ev.out);
             }
@@ -113,6 +119,39 @@ static void sync_outputs(struct x12_conn *conns, size_t n) {
     x12_comp_full_damage();
 }
 
+static int output_control_fd(void) {
+    const char *value = getenv("X12_OUTPUT_CONTROL_FD");
+    if (!value) return -1;
+    char *end;
+    long fd = strtol(value, &end, 10);
+    if (*end || fd < 3 || fd > INT_MAX) return -1;
+    int type;
+    socklen_t len = sizeof type;
+    if (getsockopt((int)fd, SOL_SOCKET, SO_TYPE, &type, &len) ||
+        type != SOCK_SEQPACKET) return -1;
+    return (int)fd;
+}
+
+static int handle_output_control(int fd, struct x12_conn *conns) {
+    struct x12_monitor_request request;
+    ssize_t size = recv(fd, &request, sizeof request, MSG_TRUNC | MSG_DONTWAIT);
+    if (size <= 0) return 0;
+    struct x12_monitor_reply reply = {0};
+    if (size == (ssize_t)sizeof request && request.command == X12_MONITOR_LIST &&
+        x12_backend->output_modes) {
+        reply.count = x12_backend->output_modes(request.output, reply.modes, X12_MONITOR_MODES);
+        reply.ok = reply.count > 0;
+    } else if (size == (ssize_t)sizeof request && request.command == X12_MONITOR_CONFIGURE &&
+               x12_backend->configure_output) {
+        reply.ok = x12_backend->configure_output(&request);
+        if (reply.ok) {
+            x12_comp_scanout_pump();
+            sync_outputs(conns, X12_MAX_CLIENTS);
+        }
+    }
+    return send(fd, &reply, sizeof reply, MSG_NOSIGNAL | MSG_DONTWAIT) == (ssize_t)sizeof reply;
+}
+
 // the resume window, tests shrink it through the environment
 static uint64_t session_ttl_ns = X12_SESSION_TTL_NS;
 
@@ -120,12 +159,39 @@ int main(int argc, char **argv) {
     const char *sock_path = argc > 1 ? argv[1] : "/tmp/x12.sock";
     struct sigaction sa;
 
-    // the host is a startup decision: --kms rides the drm card the flag
-    // names, everything else runs headless
+    int nested = 0;
+    int ready_fd = -1;
+    if (argc == 2 && !strcmp(argv[1], "--features")) {
+        puts("kms"
+#ifdef X12_HAVE_X11
+             " x11-window"
+#endif
+#ifdef X12_HAVE_LIBINPUT
+             " libinput"
+#endif
+             " ready-fd"
+             " stage6" /* Compatibility with installed launchers that check this token. */
+        );
+        return 0;
+    }
     x12_backend = &x12_backend_headless;
     for (int i = 1; i < argc; i++) {
-        if (strcmp(argv[i], "--kms") == 0) {
+        if (!strcmp(argv[i], "--ready-fd") && i + 1 < argc) {
+            char *end;
+            long value = strtol(argv[++i], &end, 10);
+            if (*end || value < 3 || value > 0x7fffffff || ready_fd >= 0) return 1;
+            ready_fd = (int)value;
+        } else if (strcmp(argv[i], "--kms") == 0) {
             x12_backend = &x12_backend_kms;
+        } else if (!strcmp(argv[i], "--x11-window")) {
+#ifdef X12_HAVE_X11
+            extern const struct x12_backend_ops x12_backend_x11;
+            nested = 1;
+            x12_backend = &x12_backend_x11;
+#else
+            fprintf(stderr, "rebuild with libX11 development files\n");
+            return 1;
+#endif
         }
     }
     memset(&sa, 0, sizeof sa);
@@ -148,7 +214,7 @@ int main(int argc, char **argv) {
         return 1;
     }
     if (x12_backend->init(argc, argv) != 0) {
-        fprintf(stderr, "x12-server: bad backend arguments\n");
+        fprintf(stderr, "x12-server: backend initialization failed\n");
         close(srv);
         // the socket file stays behind otherwise and the next spawn
         // connects into the void instead of a fresh server
@@ -177,7 +243,6 @@ int main(int argc, char **argv) {
         d.refresh_millihz = oi.refresh_millihz;
         x12_output_set(i, &d);
     }
-    x12_comp_set_size(canvas_w, canvas_h);
     x12_windows_init();
     x12_windows_set_output(canvas_w, canvas_h);
 
@@ -229,13 +294,22 @@ int main(int argc, char **argv) {
         libinput_on = 1;
     }
 #endif
-    if (libinput_on > 0) {
+    if (!nested && libinput_on > 0) {
         if (x12_libinput_start() == 0) {
             fprintf(stderr, "x12-server: libinput seat0 armed\n");
         } else {
             fprintf(stderr,
                     "x12-server: libinput unavailable, evdev only\n");
         }
+    }
+
+    if (want_libinput > 0 && x12_backend == &x12_backend_kms && !x12_input_devices()) {
+        fprintf(stderr, "X12: no accessible input devices, cancelling KMS session\n");
+        x12_libinput_stop();
+        x12_backend->shutdown();
+        close(srv);
+        if (addr.kind == X12_NET_UNIX) unlink(addr.path);
+        return 1;
     }
 
     // --gpu blends through the gl canvas, --gpu-node puts the context
@@ -253,19 +327,38 @@ int main(int argc, char **argv) {
         }
     }
     if (want_gpu) {
-        if (x12_gpu_init(gpu_node)) {
-            // a gl stack that comes up but cannot take the canvas size
-            // must not print a success it cannot back up: the cpu path
-            // still owns the screen then
-            if (x12_gpu_canvas(canvas_w, canvas_h)) {
-                fprintf(stderr, "x12-server: gpu canvas active\n");
-            } else {
-                fprintf(stderr,
-                        "x12-server: gpu canvas unavailable, cpu path\n");
+        char *matched = NULL;
+        glob_t nodes = {0};
+        if (!gpu_node && x12_backend->render_node) {
+            matched = x12_backend->render_node();
+            gpu_node = matched;
+        } else if (!gpu_node && glob("/dev/dri/renderD[0-9]*", 0, NULL, &nodes) == 0) {
+            for (size_t i = 0; i < nodes.gl_pathc; ++i) {
+                if (access(nodes.gl_pathv[i], R_OK | W_OK) == 0) {
+                    gpu_node = nodes.gl_pathv[i];
+                    break;
+                }
             }
-        } else {
-            fprintf(stderr, "x12-server: gpu engine unavailable, cpu path\n");
         }
+        if (!gpu_node && x12_backend->render_node) {
+            fprintf(stderr, "x12-server: no render node for active KMS card, cpu path\n");
+        } else {
+            fprintf(stderr, "x12-server: render node %s\n",
+                    gpu_node ? gpu_node : "EGL default (headless)");
+            if (!x12_gpu_init(gpu_node)) {
+                fprintf(stderr, "x12-server: gpu engine unavailable, cpu path\n");
+            }
+        }
+        globfree(&nodes);
+        free(matched);
+    }
+    // Both startup and hotplug build the canvas before allocating scanout BOs.
+    // GPU initialization must precede the first canvas allocation.
+    x12_comp_set_size(canvas_w, canvas_h);
+    if (x12_gpu_ready()) {
+        fprintf(stderr, "x12-server: gpu canvas active\n");
+    } else if (want_gpu) {
+        fprintf(stderr, "x12-server: gpu canvas unavailable, cpu path\n");
     }
     fprintf(stderr, "x12-server: listening on %s, canvas %ux%u\n",
             sock_path, canvas_w, canvas_h);
@@ -283,9 +376,16 @@ int main(int argc, char **argv) {
         conns[i].fd = -1;
     }
     x12_selection_init(conns, X12_MAX_CLIENTS);
+    if (ready_fd >= 0) {
+        // A single short record, written after KMS, input and GPU setup.
+        if (dprintf(ready_fd, "%u %u %d\n", canvas_w, canvas_h,
+                    x12_gpu_ready() ? 1 : 0) < 0) running = 0;
+        close(ready_fd);
+    }
 
+    int control_fd = output_control_fd();
     while (running) {
-        struct pollfd pfd[2 + X12_MAX_CLIENTS + X12_EVDEV_MAX + 1];
+        struct pollfd pfd[2 + X12_MAX_CLIENTS + X12_EVDEV_MAX + 4];
         size_t slot_of[1 + X12_MAX_CLIENTS];
         pfd[0].fd = srv;
         pfd[0].events = POLLIN;
@@ -310,7 +410,17 @@ int main(int argc, char **argv) {
         n += (nfds_t)n_ev;
         int n_li = x12_libinput_fill(&pfd[n], 1);
         n += (nfds_t)n_li;
-        int rc = poll(pfd, n, 250);
+        // Wake for KMS flips even when no new client requests arrive.
+        int drm_fd = x12_backend->event_fd ? x12_backend->event_fd() : -1;
+        if (drm_fd >= 0) pfd[n++] = (struct pollfd){.fd = drm_fd, .events = POLLIN};
+        int delay = x12_backend->frame_wait_ms ? x12_backend->frame_wait_ms() : 0;
+        int wait_fd = delay ? -1 : x12_comp_wait_fd();
+        if (wait_fd >= 0)
+            pfd[n++] = (struct pollfd){.fd = wait_fd, .events = POLLIN};
+        nfds_t control_index = n;
+        if (control_fd >= 0)
+            pfd[n++] = (struct pollfd){.fd = control_fd, .events = POLLIN};
+        int rc = poll(pfd, n, delay ? delay : (wait_fd >= 0 ? 8 : 250));
         if (rc < 0) {
             if (errno == EINTR) {
                 continue;
@@ -426,11 +536,29 @@ int main(int argc, char **argv) {
         x12_input_file_pump(&pfd[n_clients], n_file);
         x12_evdev_pump(&pfd[n_clients + n_file], n_ev);
         x12_libinput_pump(&pfd[n_clients + n_file + n_ev], n_li);
+        if (nested) x12_backend->pump();
         x12_input_dispatch();
         // the composite pass repaints whatever the commits damaged, one
         // pass per loop round keeps the damage accounting single writer
-        x12_comp_pass(conns, X12_MAX_CLIENTS);
-        x12_backend->pump();
+        if (x12_backend->frame_wait_ms) x12_backend->pump();
+        if (control_fd >= 0 && pfd[control_index].revents &&
+            !handle_output_control(control_fd, conns)) {
+            close(control_fd);
+            control_fd = -1;
+        }
+        if (x12_backend->repaint_requested && x12_backend->repaint_requested())
+            x12_comp_full_damage();
+        if (!x12_backend->frame_wait_ms || !x12_backend->frame_wait_ms()) {
+            uint64_t start = x12_now_ns();
+            x12_comp_pass(conns, X12_MAX_CLIENTS);
+            uint64_t elapsed = x12_now_ns() - start;
+            static uint64_t last_warning;
+            if (elapsed >= 50000000 && start - last_warning >= 1000000000) {
+                fprintf(stderr, "x12-server: slow composition %.1f ms\n", elapsed / 1e6);
+                last_warning = start;
+            }
+        }
+        if (!nested && !x12_backend->frame_wait_ms) x12_backend->pump();
         // flip landings become present feedback, replacements become
         // release credits for the buffers that waited on screen
         x12_comp_scanout_pump();
@@ -444,9 +572,11 @@ int main(int argc, char **argv) {
             close(conns[i].fd);
         }
     }
+    x12_comp_shutdown();
     x12_gpu_shutdown();
     x12_libinput_stop();
     x12_backend->shutdown();
+    if (control_fd >= 0) close(control_fd);
     close(srv);
     if (addr.kind == X12_NET_UNIX) {
         unlink(addr.path);

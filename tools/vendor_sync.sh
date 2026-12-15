@@ -39,4 +39,5 @@ cp src/bridge/hw-x12/*.c src/bridge/hw-x12/*.h \
 cp src/wire/x12_wire.c src/wire/x12_wire.h \
    src/wire/x12_net.c src/wire/x12_net.h \
    build/gen/x12_protocol.h build/gen/x12_tables.c "$VENDOR/hw/x12/"
+cp src/backend/output_control.h "$VENDOR/hw/x12/"
 echo "vendor: bridge sources synced"

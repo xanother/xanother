@@ -296,7 +296,9 @@ int x12_buffer_import(struct x12_conn *c, uint32_t id, int fd, uint32_t width,
         close(fd);
         return X12_ERROR_CODE_BAD_VALUE;
     }
-    uint8_t *map = mmap(0, size, PROT_READ, MAP_SHARED, fd, 0);
+    // Only explicit linear storage has a CPU row layout. Implicit and
+    // tiled images must go through EGL or KMS.
+    uint8_t *map = modifier ? MAP_FAILED : mmap(0, size, PROT_READ, MAP_SHARED, fd, 0);
     if (map == MAP_FAILED) {
         map = NULL;
     }

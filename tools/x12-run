@@ -1,0 +1,79 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+"""Start a trusted native Linux program beside its data, keeping a private log."""
+import argparse
+import os
+from pathlib import Path
+import platform
+import shutil
+import subprocess as sp
+import sys
+import tempfile
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--software", action="store_true", help="try Mesa software GL")
+    parser.add_argument("--check", action="store_true", help="inspect ELF without executing it")
+    parser.add_argument("file", nargs="?")
+    parser.add_argument("args", nargs=argparse.REMAINDER)
+    opt = parser.parse_args()
+    if not opt.file:
+        if not shutil.which("zenity"):
+            parser.error("Укажи путь к Linux-файлу или установи zenity для выбора мышью.")
+        result = sp.run(["zenity", "--file-selection", "--title=Выбери доверенную Linux-программу"],
+                        stdout=sp.PIPE, text=True)
+        if result.returncode:
+            return 1
+        opt.file = result.stdout.rstrip("\n")
+    path = Path(opt.file).expanduser().resolve(strict=True)
+    if not path.is_file():
+        parser.error("Нужен обычный файл.")
+    with path.open("rb") as stream:
+        hdr = stream.read(20)
+    if len(hdr) != 20 or hdr[:4] != b"\x7fELF" or hdr[4] not in (1, 2):
+        parser.error("Ожидается исполняемый Linux ELF, например .x86_64.")
+    bits = 32 if hdr[4] == 1 else 64
+    machine = int.from_bytes(hdr[18:20], "little" if hdr[5] == 1 else "big")
+    print(f"ELF {bits}-bit, machine={machine}, host={platform.machine()}",flush=True)
+    if platform.machine() == "x86_64" and machine not in (3, 62):
+        parser.error("Архитектура не подходит для x86_64.")
+    if not os.access(path, os.X_OK):
+        parser.error("Нет права запуска. Для доверенного файла проверь Свойства → Права и параметр noexec.")
+    if opt.check:
+        if shutil.which("readelf"):
+            out = sp.run(["readelf","-l","-d",str(path)],capture_output=True,text=True,
+                         env=dict(os.environ,LC_ALL="C"),timeout=10)
+            for line in out.stdout.splitlines():
+                if "NEEDED" in line or "interpreter:" in line:
+                    print(line.strip())
+            return out.returncode
+        print("Для списка зависимостей требуется readelf (binutils).")
+        return 0
+    if os.geteuid() == 0:
+        parser.error("Запускай от обычного пользователя.")
+    env = dict(os.environ, SDL_VIDEODRIVER="x11")
+    if opt.software:
+        env.update(LIBGL_ALWAYS_SOFTWARE="1", LIBGL_DRI3_DISABLE="1")
+    state = Path(env.get("XDG_STATE_HOME") or Path.home()/".local/state")/"x12"
+    state.mkdir(mode=0o700,parents=True,exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=state,prefix="app-",suffix=".log",delete=False) as log:
+        print("Журнал",log.name,flush=True)
+        try:
+            rc = sp.run([str(path), *opt.args], cwd=path.parent, env=env,
+                        stdout=log,stderr=sp.STDOUT).returncode
+        except FileNotFoundError:
+            print("Проверь загрузчик ELF и библиотеки нужной разрядности через --check.",file=sys.stderr)
+            return 127
+        if rc:
+            log.flush()
+            with open(log.name,"rb") as data:
+                data.seek(max(0,os.fstat(data.fileno()).st_size-4096))
+                print(data.read().decode(errors="replace"),file=sys.stderr)
+            print("Код завершения",rc,file=sys.stderr)
+        return rc if rc >= 0 else 128-rc
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except (OSError,sp.SubprocessError) as err:
+        sys.exit(str(err))

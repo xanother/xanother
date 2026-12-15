@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=X12 Restore Window
+Name[ru]=X12 — Вернуть окно
+Exec=/usr/local/libexec/xanother-x12/x12-rescue
+TryExec=/usr/local/libexec/xanother-x12/x12-rescue
+Icon=window-restore
+Categories=Utility;
+Terminal=true

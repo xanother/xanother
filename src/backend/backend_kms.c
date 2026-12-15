@@ -18,7 +18,7 @@
 
 #include <poll.h>
 #include <time.h>
-#include <dirent.h>
+#include <glob.h>
 
 #include <libudev.h>
 
@@ -31,6 +31,7 @@
 #include "backend.h"
 #include "output.h"
 #include "seat.h"
+#include "source.h"
 
 // one dumb buffer of the chain: dumb buffers map through the drm fd
 // itself so a display only driver like vkms works without any gl stack
@@ -40,6 +41,8 @@ struct dumb_bo {
     uint32_t pitch;
     uint64_t size;
     void *map;
+    // Local half-open bounds of all changes since this slot was copied.
+    uint32_t left, top, right, bottom;
 };
 
 // a client buffer imported for direct scanout: the gem handle lives on
@@ -61,7 +64,10 @@ struct so_fb {
 struct output {
     uint32_t magic;  // flip event tag
     int live;
+    int disabled;
     uint32_t conn_id, crtc_id;
+    uint32_t in_fence;
+    int vrr_saved, vrr_original;
     int crtc_idx;      // position in the drm resource list
     uint32_t plane_id; // primary plane feeding the crtc, 0 = legacy only
     drmModeModeInfo mode;
@@ -73,6 +79,10 @@ struct output {
     int front;    // slot on screen
     int pending;  // slot queued for the next flip, -1 = none
 };
+
+static int output_active(const struct output *o) {
+    return o->live && !o->disabled;
+}
 
 #define FLIP_MAGIC_OUT 0x4f555450u
 #define FLIP_MAGIC_SO 0x5343414eu
@@ -87,18 +97,17 @@ static struct x12_seat *seat;
 static int seat_paused;
 static int max_heads = X12_OUT_MAX;
 static int hdr_wanted;
-// frame pacing counters, the report names the min/avg/max interval and
-// how often a landing ran late against the fastest head's refresh
+// Count completed flips per CRTC, including shared atomic commits.
+struct pacing {
+    uint64_t last_ts, min_ns, max_ns, sum_ns;
+    uint32_t frames;
+};
 static struct {
     int enabled;
     uint64_t span_start;
-    uint64_t last_ts;
-    uint64_t min_ns, max_ns, sum_ns;
-    uint64_t target_ns;
-    uint32_t frames, late;
+    struct pacing head[X12_OUT_MAX];
 } fps;
 
-static void fps_flip(uint64_t ts);
 static void fps_report(void);
 static uint64_t now_ns(void);
 // the ppm watch sits next to the real screen when a path was named,
@@ -121,15 +130,37 @@ static int so_evq_n;
 // the two frame slots mirror the two scanout bos the compositor folds
 // into
 static int atomic_ok;
-static uint32_t pres_fb[2];
-static int pres_fd[2] = { -1, -1 };
+static int crtc_events;
+static void probe_crtc_events(void) {
+    uint64_t cap = 0;
+    crtc_events = !drmGetCap(card_fd, DRM_CAP_CRTC_IN_VBLANK_EVENT, &cap) && cap;
+    if (!crtc_events)
+        fprintf(stderr,"kms: no CRTC event identifiers, multi-output uses readback\n");
+}
+static uint32_t pres_fb[2*X12_GPU_HEADS];
+static int pres_tested[2];
+static uint64_t pres_generation[2*X12_GPU_HEADS];
+static uint64_t failed_generation;
 static int pres_front = -1, pres_pending = -1;
+static int flip_logged, flip_slow;
+static uint64_t waiting_since;
+static int repaint_after_resume;
+static void flip_landed(const char *path) {
+    waiting_since = 0;
+    if (!flip_logged || flip_slow)
+        fprintf(stderr, "kms: %s flip confirmed (%s)\n",
+                flip_slow ? "delayed" : "first", path);
+    flip_logged = 1;
+    flip_slow = 0;
+}
 static struct pres_tag {
     uint32_t magic;
     int slot;
-    int left; // heads still to land on this tag
+    int left;
+    uint32_t mask, crtc[X12_OUT_MAX];
+    uintptr_t cookie;
 } pres_tag;
-static struct x12_present_event pres_evq[8];
+static struct x12_present_event pres_evq[2*X12_OUT_MAX];
 static int pres_evq_n;
 // cached property ids of the primary plane, looked up once per device
 static struct {
@@ -153,46 +184,37 @@ static void push_out_event(int kind, int out) {
 
 // one flip landing feeds the pacing counters, the delta between two
 // landings is one frame interval on that head
-static void fps_flip(uint64_t ts) {
-    if (!fps.enabled || !ts || ts == fps.last_ts) {
+static void fps_flip(uint32_t crtc, uint64_t ts) {
+    if (!fps.enabled || !crtc) return;
+    for (int i = 0; i < n_out_slots; ++i) {
+        if (!output_active(&outs[i]) || outs[i].crtc_id != crtc) continue;
+        struct pacing *p = &fps.head[i];
+        if (ts <= p->last_ts) return;
+        if (p->last_ts) {
+            uint64_t d = ts - p->last_ts;
+            if (!p->min_ns || d < p->min_ns) p->min_ns = d;
+            if (d > p->max_ns) p->max_ns = d;
+            p->sum_ns += d;
+        }
+        p->last_ts = ts;
+        p->frames++;
         return;
     }
-    if (fps.last_ts) {
-        uint64_t d = ts - fps.last_ts;
-        if (!fps.min_ns || d < fps.min_ns) {
-            fps.min_ns = d;
-        }
-        if (d > fps.max_ns) {
-            fps.max_ns = d;
-        }
-        fps.sum_ns += d;
-        if (fps.target_ns && d > fps.target_ns + fps.target_ns / 2) {
-            fps.late++;
-        }
-    }
-    fps.last_ts = ts;
-    fps.frames++;
 }
 
 static void fps_report(void) {
-    if (!fps.enabled || !fps.frames || !fps.span_start) {
-        return;
-    }
     uint64_t now = now_ns();
-    double secs = (double)(now - fps.span_start) / 1e9;
-    if (secs <= 0) {
-        return;
+    if (!fps.enabled || !fps.span_start || now <= fps.span_start) return;
+    double secs = (now - fps.span_start) / 1e9;
+    for (int i = 0; i < n_out_slots; ++i) {
+        struct pacing *p = &fps.head[i];
+        if (!p->frames) continue;
+        double avg = p->frames > 1 ? p->sum_ns / (p->frames - 1) / 1e6 : 0;
+        fprintf(stderr, "kms backend: %s %u flips in %.1fs (%.1f fps), "
+                "interval min %.2fms avg %.2fms max %.2fms\n",
+                outs[i].name, p->frames, secs, p->frames / secs,
+                p->min_ns / 1e6, avg, p->max_ns / 1e6);
     }
-    uint32_t deltas = fps.frames > 1 ? fps.frames - 1 : 1;
-    fprintf(stderr,
-            "kms backend: %u frames in %.1fs (%.1f fps), interval min "
-            "%.2fms avg %.2fms max %.2fms, late %u\n",
-            fps.frames, secs, (double)fps.frames / secs, fps.min_ns / 1e6,
-            (fps.sum_ns / deltas) / 1e6, fps.max_ns / 1e6, fps.late);
-    fps.frames = 0;
-    fps.late = 0;
-    fps.min_ns = fps.max_ns = fps.sum_ns = 0;
-    fps.span_start = now;
 }
 
 // static HDR output metadata: the blob arms every head that exposes
@@ -348,29 +370,40 @@ static void push_event(int kind, uint32_t cookie, uint64_t ts, int out) {
 }
 
 // dumb buffer lifecycle through the raw drm ioctls
+static void dumb_free(int fd, struct dumb_bo *b);
+
 static int dumb_alloc(int fd, struct dumb_bo *b, uint32_t w, uint32_t h) {
     struct drm_mode_create_dumb arg = { .width = w, .height = h, .bpp = 32 };
     if (drmIoctl(fd, DRM_IOCTL_MODE_CREATE_DUMB, &arg) != 0) {
         return -1;
     }
+    b->left = b->top = 0;
+    b->right = w;
+    b->bottom = h;
     b->handle = arg.handle;
     b->pitch = arg.pitch;
     b->size = arg.size;
     if (drmModeAddFB(fd, w, h, 24, 32, b->pitch, b->handle, &b->fb_id) !=
         0) {
-        return -1;
+        goto fail;
     }
     struct drm_mode_map_dumb map = { .handle = b->handle };
     if (drmIoctl(fd, DRM_IOCTL_MODE_MAP_DUMB, &map) != 0) {
-        return -1;
+        goto fail;
     }
     b->map = mmap(NULL, b->size, PROT_READ | PROT_WRITE, MAP_SHARED, fd,
                   map.offset);
     if (b->map == MAP_FAILED) {
         b->map = NULL;
-        return -1;
+        goto fail;
     }
     return 0;
+fail: {
+        int error=errno;
+        dumb_free(fd,b);
+        errno=error;
+        return -1;
+    }
 }
 
 static void dumb_free(int fd, struct dumb_bo *b) {
@@ -388,6 +421,89 @@ static void dumb_free(int fd, struct dumb_bo *b) {
         b->handle = 0;
     }
 }
+
+// The cursor ioctl expects ARGB8888 in a padded device-sized buffer.
+// Alternate handles on shape changes. Ordinary movement only updates XY.
+static struct {
+    struct dumb_bo bo[2];
+    uint32_t crtc, w, h;
+    uint64_t serial;
+    int front, disabled;
+    int32_t x, y;
+} pointer_plane;
+
+static void cursor_hide(void) {
+    if (pointer_plane.crtc)
+        drmModeSetCursor(card_fd, pointer_plane.crtc, 0, 0, 0);
+    pointer_plane.crtc = 0;
+}
+
+static void cursor_reset(void) {
+    cursor_hide();
+    for (int i = 0; i < 2; i++) dumb_free(card_fd, &pointer_plane.bo[i]);
+    memset(&pointer_plane, 0, sizeof pointer_plane);
+}
+
+static int kms_cursor(int32_t x, int32_t y, uint32_t w, uint32_t h,
+                      const uint8_t *pixels, uint32_t stride, uint64_t serial) {
+    if (!pixels) { cursor_hide(); return 0; }
+    if (seat_paused || ppm_path[0] || pointer_plane.disabled || !w || !h ||
+        !serial || stride < (uint64_t)w * 4 || getenv("X12_SW_CURSOR")) return 0;
+    struct output *head = NULL;
+    for (int i = 0; i < n_out_slots; i++) {
+        struct output *o = &outs[i];
+        if (!output_active(o) || (int64_t)x+w <= o->x || (int64_t)y+h <= o->y ||
+            x >= o->x + o->mode.hdisplay || y >= o->y + o->mode.vdisplay) continue;
+        if (head) return 0; // crossing the seam needs two cursor planes
+        head = o;
+    }
+    if (!head) return 0;
+    x -= head->x;
+    y -= head->y;
+    if (!pointer_plane.w) {
+        uint64_t cw = 64, ch = 64;
+        if (drmGetCap(card_fd, DRM_CAP_CURSOR_WIDTH, &cw)) cw = 64;
+        if (drmGetCap(card_fd, DRM_CAP_CURSOR_HEIGHT, &ch)) ch = 64;
+        if (!cw || !ch || cw > 512 || ch > 512) goto failed;
+        pointer_plane.w = cw;
+        pointer_plane.h = ch;
+    }
+    if (w > pointer_plane.w || h > pointer_plane.h) return 0;
+    if (pointer_plane.crtc != head->crtc_id) cursor_hide();
+    int update = !pointer_plane.crtc || serial != pointer_plane.serial;
+    if (update) {
+        int back = 1 - pointer_plane.front;
+        struct dumb_bo *b = &pointer_plane.bo[back];
+        if (!b->map && dumb_alloc(card_fd, b, pointer_plane.w, pointer_plane.h))
+            goto failed;
+        if (b->pitch != pointer_plane.w*4) goto failed;
+        memset(b->map, 0, b->size);
+        for (uint32_t j = 0; j < h; j++)
+            memcpy((uint8_t *)b->map + j*b->pitch, pixels + (size_t)j*stride, w*4);
+        if (drmModeSetCursor(card_fd, head->crtc_id, b->handle,
+                             pointer_plane.w, pointer_plane.h)) goto failed;
+        static int logged;
+        if (!logged) fprintf(stderr, "kms backend: hardware cursor enabled\n");
+        logged = 1;
+        pointer_plane.crtc = head->crtc_id;
+        pointer_plane.front = back;
+        pointer_plane.serial = serial;
+    }
+    if (update || x != pointer_plane.x || y != pointer_plane.y) {
+        if (drmModeMoveCursor(card_fd, head->crtc_id, x, y)) goto failed;
+        pointer_plane.x = x;
+        pointer_plane.y = y;
+    }
+    return 1;
+failed:
+    cursor_reset();
+    pointer_plane.disabled = 1;
+    fprintf(stderr, "kms backend: software cursor fallback\n");
+    return 0;
+}
+
+static void vrr_restore(struct output *o);
+static void vrr_start(struct output *o);
 
 static void so_free(struct so_fb *b) {
     if (b->fb_id) {
@@ -409,6 +525,32 @@ static int mode_millihz(const drmModeModeInfo *m) {
     }
     return (int)((uint64_t)m->clock * 1000000ull /
                  ((uint64_t)m->htotal * m->vtotal));
+}
+
+// Keep the initial resolution, changing refresh only for requested profiles.
+static drmModeModeInfo fastest_mode(const drmModeConnector *conn) {
+    drmModeModeInfo best = conn->modes[0];
+    for (int i = 1; i < conn->count_modes; ++i) {
+        const drmModeModeInfo *m = &conn->modes[i];
+        if (m->hdisplay != best.hdisplay || m->vdisplay != best.vdisplay ||
+            (m->flags & (DRM_MODE_FLAG_INTERLACE | DRM_MODE_FLAG_DBLSCAN)) ||
+            m->vscan > 1 || !m->clock || !m->htotal || !m->vtotal) continue;
+        if (mode_millihz(m) > mode_millihz(&best)) best = *m;
+    }
+    return best;
+}
+
+static int activate_mode(struct output *o, drmModeModeInfo fallback) {
+    int result = drmModeSetCrtc(card_fd, o->crtc_id, o->slot[0].fb_id, 0, 0,
+                                &o->conn_id, 1, &o->mode);
+    if (result && mode_millihz(&fallback) != mode_millihz(&o->mode)) {
+        fprintf(stderr, "kms: %s %d mHz refused, retrying %d mHz\n", o->name,
+                mode_millihz(&o->mode), mode_millihz(&fallback));
+        o->mode = fallback;
+        result = drmModeSetCrtc(card_fd, o->crtc_id, o->slot[0].fb_id, 0, 0,
+                                &o->conn_id, 1, &o->mode);
+    }
+    return result;
 }
 
 // the kernel name pattern for a connector: type letter run plus the
@@ -495,6 +637,8 @@ static uint32_t pick_crtc(drmModeRes *res, const drmModeConnector *conn) {
 // a head that goes down keeps its slot and its place on the canvas,
 // only the chain and the scanout state die with the connector
 static void out_take_down(struct output *o) {
+    cursor_reset();
+    vrr_restore(o);
     int oi = (int)(o - outs);
     uint64_t ts = now_ns();
     // scanout buffers riding this head never land now, their sessions
@@ -514,6 +658,7 @@ static void out_take_down(struct output *o) {
     }
     o->front = 0;
     o->pending = -1;
+    pres_tested[0] = pres_tested[1] = 0;
     o->live = 0;
     fprintf(stderr, "kms backend: output %d (%s) down\n", oi, o->name);
     push_out_event(X12_OUTPUT_REMOVED, oi);
@@ -531,7 +676,9 @@ static int out_rearm(int oi) {
         }
         return 0;
     }
-    o->mode = conn->modes[0];
+    drmModeModeInfo fallback = conn->modes[0];
+    const char *hz = getenv("X12_REFRESH");
+    o->mode = hz && !strcmp(hz, "max") ? fastest_mode(conn) : fallback;
     drmModeFreeConnector(conn);
     uint32_t w = o->mode.hdisplay, h = o->mode.vdisplay;
     for (int i = 0; i < 2; i++) {
@@ -543,8 +690,7 @@ static int out_rearm(int oi) {
         }
         fill_black(&o->slot[i], w, h);
     }
-    if (drmModeSetCrtc(card_fd, o->crtc_id, o->slot[0].fb_id, 0, 0,
-                       &o->conn_id, 1, &o->mode) != 0) {
+    if (activate_mode(o, fallback) != 0) {
         fprintf(stderr, "kms backend: re-arm refused on %s: %s\n", o->name,
                 strerror(errno));
         for (int k = 0; k < 2; k++) {
@@ -554,7 +700,10 @@ static int out_rearm(int oi) {
     }
     o->front = 0;
     o->pending = -1;
+    pres_tested[0] = pres_tested[1] = 0;
     o->live = 1;
+    o->disabled = 0;
+    vrr_start(o);
     fprintf(stderr, "kms backend: output %d (%s) back\n", oi, o->name);
     push_out_event(X12_OUTPUT_ADDED, oi);
     return 1;
@@ -565,7 +714,18 @@ static int out_rearm(int oi) {
 // scanout get the replacement credit their frames never landed
 static void kms_seat_pause(void *ud) {
     (void)ud;
+    cursor_reset();
+    for (int i = 0; i < n_out_slots; i++) vrr_restore(&outs[i]);
     seat_paused = 1;
+    pres_pending = pres_front = -1;
+    pres_evq_n = 0;
+    pres_tag.mask = 0;
+    for (int i = 0; i < 2*X12_GPU_HEADS; ++i) {
+        if (pres_fb[i]) {
+            drmModeRmFB(card_fd, pres_fb[i]);
+            pres_fb[i] = 0;
+        }
+    }
     for (int i = 0; i < n_out_slots; i++) {
         struct output *o = &outs[i];
         if (o->conn_id == 0) {
@@ -618,6 +778,7 @@ static void out_rebuild(int oi) {
     }
     o->front = 0;
     o->pending = -1;
+    vrr_start(o);
     fprintf(stderr, "kms backend: output %d (%s) back on its feet\n", oi,
             o->name);
 }
@@ -625,12 +786,18 @@ static void out_rebuild(int oi) {
 static void kms_seat_resume(void *ud, int fd) {
     (void)ud;
     card_fd = fd;
+    failed_generation = 0;
+    drmSetClientCap(card_fd, DRM_CLIENT_CAP_UNIVERSAL_PLANES, 1);
+    atomic_ok = drmSetClientCap(card_fd, DRM_CLIENT_CAP_ATOMIC, 1) == 0;
+    probe_crtc_events();
     seat_paused = 0;
     for (int i = 0; i < n_out_slots; i++) {
-        if (outs[i].conn_id != 0) {
+        if (output_active(&outs[i])) {
             out_rebuild(i);
         }
     }
+    flip_logged = flip_slow = 0;
+    repaint_after_resume = 1;
     // cables may have moved while the vt was dark
     recheck_connectors();
 }
@@ -668,7 +835,7 @@ static uint32_t pick_plane(const struct output *o) {
     if (!pr) {
         return 0;
     }
-    uint32_t id = 0, bound = 0;
+    uint32_t id = 0, bound = 0, available = 0;
     for (uint32_t i = 0; i < pr->count_planes && !id; i++) {
         drmModePlane *pl = drmModeGetPlane(card_fd, pr->planes[i]);
         if (!pl) {
@@ -678,7 +845,11 @@ static uint32_t pick_plane(const struct output *o) {
             uint64_t t = 0;
             if (prop_get(DRM_MODE_OBJECT_PLANE, pl->plane_id, "type", &t) == 0) {
                 if (t == DRM_PLANE_TYPE_PRIMARY) {
-                    id = pl->plane_id;
+                    if (pl->crtc_id == o->crtc_id) {
+                        id = pl->plane_id;
+                    } else if (!pl->crtc_id && !available) {
+                        available = pl->plane_id;
+                    }
                 }
             } else if (pl->crtc_id == o->crtc_id) {
                 bound = pl->plane_id;
@@ -687,7 +858,7 @@ static uint32_t pick_plane(const struct output *o) {
         drmModeFreePlane(pl);
     }
     drmModeFreePlaneResources(pr);
-    return id ? id : bound;
+    return id ? id : (bound ? bound : available);
 }
 
 // the six property ids the atomic commits address by, one lookup
@@ -703,11 +874,47 @@ static void cache_plane_props(uint32_t plane_id) {
     pl_props.src_h = obj_prop(DRM_MODE_OBJECT_PLANE, plane_id, "SRC_H");
 }
 
+static int kms_can_fence(void) {
+    if (!atomic_ok || seat_paused) return 0;
+    for (int i = 0; i < n_out_slots; i++)
+        if (output_active(&outs[i]) && !outs[i].in_fence) return 0;
+    return 1;
+}
+
+static int kms_modifier_supported(uint32_t format, uint64_t modifier) {
+    uint64_t cap = 0;
+    if (!atomic_ok || drmGetCap(card_fd, DRM_CAP_ADDFB2_MODIFIERS, &cap) || !cap)
+        return 0;
+    int heads = 0;
+    for (int i = 0; i < n_out_slots; i++) {
+        if (!output_active(&outs[i])) continue;
+        uint64_t id = 0;
+        if (prop_get(DRM_MODE_OBJECT_PLANE, outs[i].plane_id, "IN_FORMATS", &id) || !id)
+            return 0;
+        drmModePropertyBlobPtr blob = drmModeGetPropertyBlob(card_fd, id);
+        if (!blob) return 0;
+        drmModeFormatModifierIterator it = {0};
+        int found = 0;
+        while (drmModeFormatModifierBlobIterNext(blob, &it)) {
+            if (it.fmt == format && it.mod == modifier) { found = 1; break; }
+        }
+        drmModeFreePropertyBlob(blob);
+        if (!found) {
+            fprintf(stderr, "kms: %s plane %u lacks format %08x modifier %016llx\n",
+                    outs[i].name, outs[i].plane_id, format, (unsigned long long)modifier);
+            return 0;
+        }
+        heads++;
+    }
+    return heads > 0;
+}
+
 // turns one gpu frame slot into an fb on this device, the gem handle is
 // dropped right after the wrap so only the fb keeps the buffer alive
-static int pres_import(const struct x12_gpu_frame *f) {
-    int slot = f->slot;
-    if (pres_fd[slot] == f->dmabuf_fd) {
+static int pres_import(const struct x12_gpu_frame *frame, int head) {
+    const struct x12_gpu_frame *f=frame->heads ? &frame->heads[head] : frame;
+    int slot=frame->slot + (frame->heads ? 2*head : 0);
+    if (pres_fb[slot] && pres_generation[slot] == frame->generation) {
         return 1;
     }
     if (pres_fb[slot]) {
@@ -738,8 +945,9 @@ static int pres_import(const struct x12_gpu_frame *f) {
     if (rc != 0) {
         return 0;
     }
+    pres_tested[frame->slot] = 0;
     pres_fb[slot] = fb;
-    pres_fd[slot] = f->dmabuf_fd;
+    pres_generation[slot] = frame->generation;
     return 1;
 }
 
@@ -755,24 +963,88 @@ static void pres_wait(void) {
             break;
         }
     }
-    pres_pending = -1;
+    // A timeout does not release a buffer still owned by the display.
 }
 
-// the direct gpu path: one atomic commit points every dirty head at the
-// finished frame slot. untouched heads keep their plane, 0 falls back
-static int kms_present_gpu(const struct x12_gpu_frame *frame,
-                           const struct x12_rect *rects, int n_rects) {
-    if (!atomic_ok || !frame || frame->slot < 0 || frame->slot > 1) {
+static char *kms_render_node(void) {
+    return drmGetRenderDeviceNameFromFd(card_fd);
+}
+
+static int out_busy(const struct output *o);
+static void out_wait(struct output *o);
+
+static int kms_gpu_slot_ready(int slot, uint64_t generation) {
+    if (failed_generation == generation || seat_paused || !atomic_ok || ppm_path[0]) {
         return 0;
     }
-    if (!pres_import(frame)) {
+    pres_wait();
+    if (pres_pending >= 0 || slot == pres_front) {
+        return 0;
+    }
+    for (int i = 0; i < n_out_slots; ++i) {
+        struct output *o = &outs[i];
+        if (!output_active(o)) {
+            continue;
+        }
+        if (!o->plane_id || !pl_props.fb_id) {
+            return 0;
+        }
+        for (int j = 0; j < i; ++j) {
+            if (output_active(&outs[j]) && (!crtc_events || outs[j].plane_id == o->plane_id)) {
+                return 0;
+            }
+        }
+        if (out_busy(o)) {
+            out_wait(o);
+            if (out_busy(o)) {
+                return 0;
+            }
+        }
+    }
+    return 1;
+}
+
+// Move all live heads together. Otherwise an unchanged head could still
+// scan out the BO being reused by the next frame.
+static int kms_present_gpu(const struct x12_gpu_frame *frame,
+                           const struct x12_rect *rects, int n_rects) {
+    (void)rects;
+    (void)n_rects;
+    if (seat_paused || !atomic_ok || !frame || frame->slot < 0 || frame->slot > 1) {
         return 0;
     }
     if (pres_pending >= 0) {
-        pres_wait();
-        if (pres_pending >= 0) {
+        return 0;
+    }
+    uint32_t mask = 0;
+    for (int i=0; i<n_out_slots; i++) {
+        struct output *o=&outs[i];
+        if (!output_active(o)) continue;
+        if (!o->plane_id || !o->crtc_id || !pl_props.fb_id ||
+            o->x < 0 || o->y < 0 || !o->mode.hdisplay || !o->mode.vdisplay ||
+            (uint64_t)o->x + o->mode.hdisplay > frame->width ||
+            (uint64_t)o->y + o->mode.vdisplay > frame->height) return 0;
+        for (int j=0; j<i; j++)
+            if (output_active(&outs[j]) && (outs[j].crtc_id == o->crtc_id ||
+                outs[j].plane_id == o->plane_id)) return 0;
+        mask |= 1u << i;
+    }
+    if (!crtc_events && (mask & (mask-1u))) return 0;
+    if (!mask || frame->slot == pres_front) return 0;
+    for (int h=0; h<n_out_slots; h++) {
+        if (!(mask & (1u<<h))) continue;
+        if (frame->heads) {
+            const struct x12_gpu_frame *t=&frame->heads[h];
+            if (t->origin_x!=outs[h].x || t->origin_y!=outs[h].y ||
+                t->width!=outs[h].mode.hdisplay || t->height!=outs[h].mode.vdisplay ||
+                t->dmabuf_fd<0 || t->slot!=frame->slot) return 0;
+        }
+        if (!pres_import(frame,h)) {
+            fprintf(stderr,"kms: GBM import failed on %s, using readback\n",outs[h].name);
+            failed_generation=frame->generation;
             return 0;
         }
+        if (!frame->heads) break;
     }
     drmModeAtomicReqPtr rq = drmModeAtomicAlloc();
     if (!rq) {
@@ -781,54 +1053,81 @@ static int kms_present_gpu(const struct x12_gpu_frame *frame,
     int heads = 0;
     for (int oi = 0; oi < n_out_slots; oi++) {
         struct output *o = &outs[oi];
-        if (!o->live || !o->plane_id || !pl_props.fb_id) {
+        if (!output_active(o) || !o->plane_id || !pl_props.fb_id) {
             continue;
         }
-        int dirty = 0;
-        for (int k = 0; k < n_rects && !dirty; k++) {
-            int64_t x0 = rects[k].x > o->x ? rects[k].x : o->x;
-            int64_t y0 = rects[k].y > o->y ? rects[k].y : o->y;
-            int64_t x1 = rects[k].x + (int64_t)rects[k].w;
-            int64_t y1 = rects[k].y + (int64_t)rects[k].h;
-            if (x1 > o->x + (int64_t)o->mode.hdisplay) {
-                x1 = o->x + (int64_t)o->mode.hdisplay;
-            }
-            if (y1 > o->y + (int64_t)o->mode.vdisplay) {
-                y1 = o->y + (int64_t)o->mode.vdisplay;
-            }
-            dirty = x1 > x0 && y1 > y0;
+        if (frame->fence_fd >= 0 && (!o->in_fence ||
+            drmModeAtomicAddProperty(rq, o->plane_id, o->in_fence, frame->fence_fd) < 0)) {
+            drmModeAtomicFree(rq);
+            return 0;
         }
-        if (!dirty) {
-            continue;
+        uint32_t ids[] = {pl_props.fb_id, pl_props.src_x, pl_props.src_y,
+                          pl_props.src_w, pl_props.src_h, pl_props.crtc_id};
+        uint32_t fb_id=pres_fb[frame->slot + (frame->heads ? 2*oi : 0)];
+        if (!pres_tested[frame->slot])
+            fprintf(stderr,"kms: %s fb=%u plane=%u source=%d,%d size=%ux%u\n",
+                    o->name,fb_id,o->plane_id,frame->heads?0:o->x,frame->heads?0:o->y,
+                    o->mode.hdisplay,o->mode.vdisplay);
+        uint64_t values[] = {fb_id, frame->heads ? 0 : (uint64_t)o->x << 16,
+                             frame->heads ? 0 : (uint64_t)o->y << 16, (uint64_t)o->mode.hdisplay << 16,
+                             (uint64_t)o->mode.vdisplay << 16, o->crtc_id};
+        for (size_t k = 0; k < sizeof ids / sizeof ids[0]; ++k) {
+            if (!ids[k] || drmModeAtomicAddProperty(rq, o->plane_id,
+                                                    ids[k], values[k]) < 0) {
+                drmModeAtomicFree(rq);
+                return 0;
+            }
         }
-        drmModeAtomicAddProperty(rq, o->plane_id, pl_props.fb_id,
-                                 pres_fb[frame->slot]);
-        drmModeAtomicAddProperty(rq, o->plane_id, pl_props.src_x,
-                                 (uint64_t)o->x << 16);
-        drmModeAtomicAddProperty(rq, o->plane_id, pl_props.src_y,
-                                 (uint64_t)o->y << 16);
-        drmModeAtomicAddProperty(rq, o->plane_id, pl_props.src_w,
-                                 (uint64_t)o->mode.hdisplay << 16);
-        drmModeAtomicAddProperty(rq, o->plane_id, pl_props.src_h,
-                                 (uint64_t)o->mode.vdisplay << 16);
-        drmModeAtomicAddProperty(rq, o->plane_id, pl_props.crtc_id,
-                                 o->crtc_id);
         heads++;
     }
     if (!heads) {
         drmModeAtomicFree(rq);
         return 0;
     }
+    // Check the actual FB and complete set of output planes before the
+    // first flip of each imported BO. Re-import after resume resets this.
+    if (!pres_tested[frame->slot]) {
+        if (drmModeAtomicCommit(card_fd, rq, DRM_MODE_ATOMIC_TEST_ONLY, NULL)) {
+            int error = errno;
+            drmModeAtomicFree(rq);
+            if (error != EBUSY && error != EINTR) {
+                failed_generation = frame->generation;
+                fprintf(stderr, "kms: GBM TEST_ONLY failed (%s), using readback\n",
+                        strerror(error));
+            }
+            return 0;
+        }
+        pres_tested[frame->slot] = 1;
+        fprintf(stderr, "kms: GBM slot %d passed TEST_ONLY on %d output(s)\n",
+                frame->slot, heads);
+    }
     pres_tag.magic = FLIP_MAGIC_PRES;
     pres_tag.slot = frame->slot;
     pres_tag.left = heads;
+    pres_tag.mask = mask;
+    for (int i=0; i<n_out_slots; i++) pres_tag.crtc[i]=outs[i].crtc_id;
+    // Odd cookies distinguish GBM commits from aligned legacy pointers.
+    // A delayed event from before a VT switch must not retire a new slot.
+    pres_tag.cookie = (pres_tag.cookie + 2u) | 1u;
     int rc = drmModeAtomicCommit(card_fd, rq,
                                  DRM_MODE_PAGE_FLIP_EVENT |
                                      DRM_MODE_ATOMIC_NONBLOCK,
-                                 &pres_tag);
+                                 (void *)pres_tag.cookie);
+    int commit_error = errno;
     drmModeAtomicFree(rq);
     if (rc != 0) {
+        errno = commit_error;
+        if (errno != EBUSY && errno != EINTR) {
+            fprintf(stderr, "kms backend: atomic commit rejected (%s), using readback\n",
+                    strerror(errno));
+            failed_generation = frame->generation;
+        }
         return 0;
+    }
+    static int logged_fence;
+    if (!logged_fence && frame->fence_fd >= 0) {
+        fprintf(stderr, "kms backend: native fence -> IN_FENCE_FD\n");
+        logged_fence = 1;
     }
     pres_pending = frame->slot;
     return 1;
@@ -889,23 +1188,19 @@ static int output_bring_up(drmModeRes *res, uint32_t conn_id) {
     if (o->plane_id) {
         cache_plane_props(o->plane_id);
     }
-    o->mode = conn->modes[0];
+    drmModeModeInfo fallback = conn->modes[0];
+    const char *hz = getenv("X12_REFRESH");
+    o->mode = hz && !strcmp(hz, "max") ? fastest_mode(conn) : fallback;
     o->mm_w = conn->mmWidth;
     o->mm_h = conn->mmHeight;
     snprintf(o->name, sizeof o->name, "%s-%u", type_name(conn->connector_type),
              conn->connector_type_id);
     drmModeFreeConnector(conn);
-    if (idx >= n_out_slots) {
-        n_out_slots = idx + 1;
-    }
-    if (n_used_crtcs < (int)(sizeof used_crtcs / sizeof used_crtcs[0])) {
-        used_crtcs[n_used_crtcs++] = crtc_id;
-    }
     // outputs tile left to right at y zero, a fresh head takes the next
     // free place on the right edge of what is already there
     int32_t x = 0;
     for (int i = 0; i < n_out_slots; i++) {
-        if (i != idx && outs[i].live &&
+        if (i != idx && output_active(&outs[i]) &&
             outs[i].x + (int32_t)outs[i].mode.hdisplay > x) {
             x = outs[i].x + (int32_t)outs[i].mode.hdisplay;
         }
@@ -927,8 +1222,7 @@ static int output_bring_up(drmModeRes *res, uint32_t conn_id) {
         }
         fill_black(&o->slot[i], w, h);
     }
-    if (drmModeSetCrtc(card_fd, o->crtc_id, o->slot[0].fb_id, 0, 0,
-                       &o->conn_id, 1, &o->mode) != 0) {
+    if (activate_mode(o, fallback) != 0) {
         fprintf(stderr, "kms backend: set crtc refused on %s: %s\n", o->name,
                 strerror(errno));
         for (int k = 0; k < 2; k++) {
@@ -940,7 +1234,17 @@ static int output_bring_up(drmModeRes *res, uint32_t conn_id) {
     }
     o->front = 0;
     o->pending = -1;
+    if (idx >= n_out_slots) {
+        n_out_slots = idx + 1;
+    }
+    if (n_used_crtcs < (int)(sizeof used_crtcs / sizeof used_crtcs[0])) {
+        used_crtcs[n_used_crtcs++] = crtc_id;
+    }
+    pres_tested[0] = pres_tested[1] = 0;
     o->live = 1;
+    fprintf(stderr, "kms backend: live %s %ux%u at %d mHz x=%d\n",
+            o->name, w, h, (int)mode_millihz(&o->mode), x);
+    vrr_start(o);
     return idx;
 }
 
@@ -948,7 +1252,7 @@ static int output_bring_up(drmModeRes *res, uint32_t conn_id) {
 void x12_kms_bbox(uint32_t *w, uint32_t *h) {
     uint32_t cw = 0, ch = 0;
     for (int i = 0; i < n_out_slots; i++) {
-        if (!outs[i].live) {
+        if (!output_active(&outs[i])) {
             continue;
         }
         if ((uint32_t)outs[i].x + outs[i].mode.hdisplay > cw) {
@@ -962,29 +1266,43 @@ void x12_kms_bbox(uint32_t *w, uint32_t *h) {
     *h = ch;
 }
 
-static void flip_handler(int fd, unsigned int seq, unsigned int tv_sec,
+static void handle_flip(unsigned int crtc, int fd, unsigned int seq, unsigned int tv_sec,
                          unsigned int tv_usec, void *user) {
     (void)fd;
     (void)seq;
     uint64_t ts = (uint64_t)tv_sec * 1000000000ull + (uint64_t)tv_usec * 1000ull;
-    fps_flip(ts);
     if (!user) {
         return;
     }
     struct so_fb *probe = user;
-    struct pres_tag *pt = user;
-    if (pt->magic == FLIP_MAGIC_PRES) {
-        // one tag fans out to several heads, the last landing reports
-        if (--pt->left > 0) {
-            return;
+    if ((uintptr_t)user & 1u) {
+        struct pres_tag *pt = &pres_tag;
+        if ((uintptr_t)user != pt->cookie || pres_pending < 0 || !pt->mask) return;
+        // libdrm v2 callbacks lack a CRTC id. Only unambiguous single
+        // output commits can be attributed without that information.
+        int head = -1;
+        if (!crtc && (pt->mask & (pt->mask - 1u))) return;
+        for (int i=0; i<X12_OUT_MAX; i++) {
+            if ((pt->mask & (1u<<i)) && (!crtc || pt->crtc[i] == crtc)) {
+                head = i;
+                break;
+            }
         }
+        if (head < 0) return;
+        pt->mask &= ~(1u<<head);
+        if (pres_evq_n < (int)(sizeof pres_evq / sizeof pres_evq[0]))
+            pres_evq[pres_evq_n++] = (struct x12_present_event){
+                .slot=pt->slot, .out=head, .ts=ts};
+        // Acknowledge only the head whose replacement actually landed.
+        if (outs[head].live && outs[head].crtc_id == pt->crtc[head] && so_front[head]) {
+            push_event(X12_SCANOUT_REPLACED, so_front[head]->cookie, ts, head);
+            so_free(so_front[head]);
+            so_front[head] = NULL;
+        }
+        if (--pt->left > 0) return;
+        flip_landed("GBM, all heads");
         pres_front = pt->slot;
         pres_pending = -1;
-        if (pres_evq_n < (int)(sizeof pres_evq / sizeof pres_evq[0])) {
-            pres_evq[pres_evq_n].slot = pt->slot;
-            pres_evq[pres_evq_n].ts = ts;
-            pres_evq_n++;
-        }
         return;
     }
     if (probe->magic == FLIP_MAGIC_SO) {
@@ -1000,6 +1318,7 @@ static void flip_handler(int fd, unsigned int seq, unsigned int tv_sec,
         }
         // the client buffer hit the screen, the flip moment is the
         // scanout time the present feedback reports
+        flip_landed("direct scanout");
         landed->queued = 0;
         push_event(X12_SCANOUT_LANDED, landed->cookie, ts, out);
         so_front[out] = landed;
@@ -1010,6 +1329,7 @@ static void flip_handler(int fd, unsigned int seq, unsigned int tv_sec,
     struct output *o = user;
     int oi = (int)(o - outs);
     if (o->pending >= 0) {
+        flip_landed(o->name);
         o->front = o->pending;
         o->pending = -1;
     }
@@ -1018,6 +1338,17 @@ static void flip_handler(int fd, unsigned int seq, unsigned int tv_sec,
         so_free(so_front[oi]);
         so_front[oi] = 0;
     }
+}
+
+static void flip_handler(int fd, unsigned int seq, unsigned int sec,
+                         unsigned int usec, void *user) {
+    handle_flip(0, fd, seq, sec, usec, user);
+}
+
+static void flip_handler2(int fd, unsigned int seq, unsigned int sec,
+                          unsigned int usec, unsigned int crtc, void *user) {
+    if (user) fps_flip(crtc, (uint64_t)sec * 1000000000ull + (uint64_t)usec * 1000ull);
+    handle_flip(crtc, fd, seq, sec, usec, user);
 }
 
 static void drain_flip_events(void) {
@@ -1043,6 +1374,25 @@ static int out_busy(const struct output *o) {
     return 0;
 }
 
+// A late event must not allow the next composition to overwrite a live BO.
+// Keep polling input, logind and the DRM fd while waiting.
+static int kms_frame_wait_ms(void) {
+    int busy = pres_pending >= 0;
+    for (int i = 0; i < n_out_slots && !busy; i++)
+        busy = output_active(&outs[i]) && out_busy(&outs[i]);
+    if (seat_paused || !busy) {
+        waiting_since = 0;
+        return 0;
+    }
+    uint64_t now = now_ns();
+    if (!waiting_since) waiting_since = now;
+    if (now - waiting_since > 1000000000ull && !flip_slow) {
+        fprintf(stderr, "kms: no flip completion for 1s, pending GBM slot=%d\n", pres_pending);
+        flip_slow = 1;
+    }
+    return 100;
+}
+
 // waits until the queued flip lands or the screen proves dead. the
 // chain only holds two slots, a third frame must not race the flip
 static void out_wait(struct output *o) {
@@ -1055,15 +1405,12 @@ static void out_wait(struct output *o) {
             break;
         }
     }
-    if (o->pending >= 0) {
-        // the flip never reported, keep the chain moving anyway
-        o->front = o->pending;
-        o->pending = -1;
-    }
+    // A timeout cannot transfer ownership. Only flip_handler retires a slot.
 }
 
 static int kms_init(int argc, char **argv) {
     const char *node = NULL;
+    memset(&fps, 0, sizeof fps);
     fps.enabled = 1;
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--kms-node") == 0 && i + 1 < argc) {
@@ -1092,34 +1439,43 @@ static int kms_init(int argc, char **argv) {
         }
     }
     if (!node) {
-        // a plain --kms takes the first real card, a multi gpu box
-        // names its node with --kms-node instead
-        DIR *d = opendir("/dev/dri");
-        if (d) {
-            struct dirent *e;
-            while ((e = readdir(d))) {
-                if (strncmp(e->d_name, "card", 4) != 0) {
+        // Prefer a card with a connected monitor over a render-only GPU.
+        glob_t cards = {0};
+        static char picked[288];
+        if (glob("/dev/dri/card[0-9]*", 0, NULL, &cards) == 0) {
+            for (size_t i = 0; i < cards.gl_pathc; ++i) {
+                const char *path = cards.gl_pathv[i];
+                const char *name = strrchr(path, '/') + 1;
+                if (name[4 + strspn(name + 4, "0123456789")]) {
                     continue;
                 }
-                const char *s = e->d_name + 4;
-                int all_digits = *s != 0;
-                while (*s) {
-                    if (*s < '0' || *s > '9') {
-                        all_digits = 0;
-                        break;
+                if (!node) {
+                    snprintf(picked, sizeof picked, "%s", path);
+                    node = picked;
+                }
+                char pattern[320];
+                snprintf(pattern, sizeof pattern, "/sys/class/drm/%s-*/status", name);
+                glob_t outputs = {0};
+                int live = 0;
+                if (glob(pattern, 0, NULL, &outputs) == 0) {
+                    for (size_t j = 0; j < outputs.gl_pathc && !live; ++j) {
+                        FILE *f = fopen(outputs.gl_pathv[j], "r");
+                        if (f) {
+                            char state[32];
+                            live = fscanf(f, "%31s", state) == 1 &&
+                                   strcmp(state, "connected") == 0;
+                            fclose(f);
+                        }
                     }
-                    s++;
                 }
-                if (!all_digits) {
-                    continue;
+                globfree(&outputs);
+                if (live) {
+                    snprintf(picked, sizeof picked, "%s", path);
+                    break;
                 }
-                static char picked[288];
-                snprintf(picked, sizeof picked, "/dev/dri/%s", e->d_name);
-                node = picked;
-                break;
             }
-            closedir(d);
         }
+        globfree(&cards);
     }
     if (!node) {
         fprintf(stderr,
@@ -1127,6 +1483,7 @@ static int kms_init(int argc, char **argv) {
                 "--kms-node /dev/dri/card0 explicitly\n");
         return -1;
     }
+    fprintf(stderr, "kms backend: requested card %s\n", node);
     fps.span_start = now_ns();
     static const struct x12_seat_ops seat_ops = {
         .on_pause = kms_seat_pause,
@@ -1153,6 +1510,7 @@ static int kms_init(int argc, char **argv) {
     // direct gpu flips. both are optional, the legacy path stays
     drmSetClientCap(card_fd, DRM_CLIENT_CAP_UNIVERSAL_PLANES, 1);
     atomic_ok = drmSetClientCap(card_fd, DRM_CLIENT_CAP_ATOMIC, 1) == 0;
+    probe_crtc_events();
     if (atomic_ok) {
         fprintf(stderr, "kms backend: atomic flips armed\n");
     }
@@ -1170,7 +1528,9 @@ static int kms_init(int argc, char **argv) {
         output_bring_up(res, res->connectors[i]);
     }
     drmModeFreeResources(res);
-    if (n_out_slots == 0) {
+    uint32_t live_w, live_h;
+    x12_kms_bbox(&live_w, &live_h);
+    if (!live_w || !live_h) {
         fprintf(stderr,
                 "x12-server: no usable connector with a live crtc on %s\n",
                 node);
@@ -1183,6 +1543,7 @@ static int kms_init(int argc, char **argv) {
     memset(&evctx, 0, sizeof evctx);
     evctx.version = DRM_EVENT_CONTEXT_VERSION;
     evctx.page_flip_handler = flip_handler;
+    evctx.page_flip_handler2 = flip_handler2;
 
     // hotplug arrives as a udev change on the drm subsystem, without
     // the monitor the pump falls back to polling every connector
@@ -1219,11 +1580,10 @@ fail:
         outs[i].conn_id = 0;
     }
     n_out_slots = 0;
-    if (card_fd >= 0) {
-        drmDropMaster(card_fd);
-        close(card_fd);
-        card_fd = -1;
-    }
+    n_used_crtcs = 0;
+    x12_seat_close(seat);
+    seat = NULL;
+    card_fd = -1;
     return -1;
 }
 
@@ -1240,6 +1600,8 @@ static void kms_destroy(void) {
     if (card_fd < 0) {
         return;
     }
+    cursor_reset();
+    for (int i = 0; i < n_out_slots; i++) vrr_restore(&outs[i]);
     if (hdr_wanted) {
         hdr_disarm();
     }
@@ -1263,11 +1625,11 @@ static void kms_destroy(void) {
     for (int i = 0; i < X12_OUT_MAX; i++) {
         so_front[i] = 0;
     }
-    for (int i = 0; i < 2; i++) {
+    for (int i = 0; i < 2*X12_GPU_HEADS; i++) {
         if (pres_fb[i]) {
             drmModeRmFB(card_fd, pres_fb[i]);
             pres_fb[i] = 0;
-            pres_fd[i] = -1;
+            pres_generation[i] = 0;
         }
     }
     pres_front = pres_pending = -1;
@@ -1296,6 +1658,40 @@ static void write_ppm(const char *path, const uint32_t *fb, uint32_t w,
     fclose(f);
 }
 
+static int mark_output(struct output *o, const struct x12_rect *rects, int n) {
+    int touched = 0;
+    for (int i = 0; i < n; ++i) {
+        int64_t x = (int64_t)rects[i].x - o->x, y = (int64_t)rects[i].y - o->y;
+        int64_t end_x = x + rects[i].w, end_y = y + rects[i].h;
+        if (x < 0) x = 0;
+        if (y < 0) y = 0;
+        if (end_x > o->mode.hdisplay) end_x = o->mode.hdisplay;
+        if (end_y > o->mode.vdisplay) end_y = o->mode.vdisplay;
+        if (x >= end_x || y >= end_y) continue;
+        touched = 1;
+        for (int j = 0; j < 2; j++) {
+            struct dumb_bo *b = &o->slot[j];
+            if (!b->right || x < b->left) b->left = (uint32_t)x;
+            if (!b->bottom || y < b->top) b->top = (uint32_t)y;
+            if (end_x > b->right) b->right = (uint32_t)end_x;
+            if (end_y > b->bottom) b->bottom = (uint32_t)end_y;
+        }
+    }
+    return touched;
+}
+
+static size_t copy_slot(struct output *o, int idx, const uint32_t *fb, uint32_t cw) {
+    struct dumb_bo *b = &o->slot[idx];
+    size_t bytes = (size_t)(b->right - b->left) * 4;
+    size_t total = bytes * (b->bottom - b->top);
+    for (uint32_t y = b->top; y < b->bottom; ++y) {
+        const uint32_t *src = fb + ((size_t)o->y + y) * cw + o->x + b->left;
+        memcpy((uint8_t *)b->map + (size_t)y * b->pitch + b->left * 4, src, bytes);
+    }
+    b->left = b->top = b->right = b->bottom = 0;
+    return total;
+}
+
 static void kms_present(const uint32_t *fb, const struct x12_rect *rects,
                         int n_rects) {
     if (seat_paused) {
@@ -1303,36 +1699,25 @@ static void kms_present(const uint32_t *fb, const struct x12_rect *rects,
         // rebuild carries the frame
         return;
     }
+    pres_wait();
+    if (pres_pending >= 0) {
+        return;
+    }
     uint32_t cw = 0, ch = 0;
     x12_kms_bbox(&cw, &ch);
-    int flipped = 0;
+
     for (int oi = 0; oi < n_out_slots; oi++) {
         struct output *o = &outs[oi];
-        if (!o->live) {
+        if (!output_active(o)) {
             continue;
         }
         // only the outputs the damage touched flip, the rest keep
         // showing the frame they already have
-        int dirty = 0;
-        for (int k = 0; k < n_rects && !dirty; k++) {
-            int64_t x0 = rects[k].x > o->x ? rects[k].x : o->x;
-            int64_t y0 = rects[k].y > o->y ? rects[k].y : o->y;
-            int64_t x1 = rects[k].x + (int64_t)rects[k].w;
-            int64_t y1 = rects[k].y + (int64_t)rects[k].h;
-            if (x1 > o->x + (int64_t)o->mode.hdisplay) {
-                x1 = o->x + (int64_t)o->mode.hdisplay;
-            }
-            if (y1 > o->y + (int64_t)o->mode.vdisplay) {
-                y1 = o->y + (int64_t)o->mode.vdisplay;
-            }
-            dirty = x1 > x0 && y1 > y0;
-        }
-        if (!dirty) {
-            continue;
-        }
+        if (!mark_output(o, rects, n_rects)) continue;
         if (out_busy(o)) {
             // the previous flip has not landed, its slot must stay put
             out_wait(o);
+            if (out_busy(o)) continue;
         }
         // the flip goes to the slot the screen is not reading
         int cur = 1 - o->front;
@@ -1340,16 +1725,7 @@ static void kms_present(const uint32_t *fb, const struct x12_rect *rects,
         if (!bo->map) {
             continue;
         }
-        // the canvas packs rows at its own width, the dumb pitch is
-        // bytes, the copy runs row by row so both stay honest
-        uint32_t w = o->mode.hdisplay, h = o->mode.vdisplay;
-        for (uint32_t y = 0; y < h; y++) {
-            const uint8_t *src =
-                (const uint8_t *)fb +
-                ((size_t)(o->y + (int32_t)y) * cw + (size_t)o->x) * 4;
-            memcpy((uint8_t *)bo->map + (size_t)y * bo->pitch, src,
-                   (size_t)w * 4);
-        }
+        copy_slot(o, cur, fb, cw);
         if (drmModePageFlip(card_fd, o->crtc_id, bo->fb_id,
                             DRM_MODE_PAGE_FLIP_EVENT, o) != 0) {
             fprintf(stderr, "x12-server: page flip failed on %s: %s\n",
@@ -1357,14 +1733,11 @@ static void kms_present(const uint32_t *fb, const struct x12_rect *rects,
             continue;
         }
         o->pending = cur;
-        flipped = 1;
+
     }
     if (ppm_path[0]) {
         write_ppm(ppm_path, fb, cw, ch);
-    } else if (!flipped) {
-        // nothing live to show it on, keep the pixels around for the
-        // test tools instead of dropping them silently
-        write_ppm("screen.ppm", fb, cw, ch);
+
     }
 }
 
@@ -1379,13 +1752,163 @@ static int kms_output_info(int out, struct x12_out_info *info) {
     struct output *o = &outs[out];
     info->x = o->x;
     info->y = o->y;
-    info->width = o->mode.hdisplay;
-    info->height = o->mode.vdisplay;
+    info->width = o->disabled ? 0 : o->mode.hdisplay;
+    info->height = o->disabled ? 0 : o->mode.vdisplay;
     info->mm_width = o->mm_w;
     info->mm_height = o->mm_h;
-    info->refresh_millihz = (uint32_t)mode_millihz(&o->mode);
+    info->refresh_millihz = o->disabled ? 0 : (uint32_t)mode_millihz(&o->mode);
     info->name = o->name;
     info->live = 1;
+    return 1;
+}
+
+static struct x12_monitor_mode display_mode(const drmModeModeInfo *m) {
+    if ((m->flags & (DRM_MODE_FLAG_INTERLACE | DRM_MODE_FLAG_DBLSCAN)) ||
+        m->vscan > 1 || !m->hdisplay || !m->vdisplay)
+        return (struct x12_monitor_mode){0};
+    return (struct x12_monitor_mode){m->hdisplay, m->vdisplay, (uint32_t)mode_millihz(m)};
+}
+
+static int same_display_mode(struct x12_monitor_mode a, struct x12_monitor_mode b) {
+    return a.width == b.width && a.height == b.height &&
+           a.refresh_millihz == b.refresh_millihz;
+}
+
+static drmModeConnector *mode_connector(unsigned out) {
+    if (seat_paused || out >= (unsigned)n_out_slots || !outs[out].live) return NULL;
+    drmModeConnector *conn = drmModeGetConnectorCurrent(card_fd, outs[out].conn_id);
+    if (conn && conn->connection != DRM_MODE_CONNECTED) {
+        drmModeFreeConnector(conn);
+        return NULL;
+    }
+    return conn;
+}
+
+static uint32_t kms_output_modes(unsigned out, struct x12_monitor_mode *modes, uint32_t capacity) {
+    drmModeConnector *conn = mode_connector(out);
+    if (!conn) return 0;
+    uint32_t count = 0;
+    for (int i = 0; i < conn->count_modes && count < capacity; i++) {
+        struct x12_monitor_mode mode = display_mode(&conn->modes[i]);
+        if (!mode.refresh_millihz || mode.width > X12_MONITOR_LIMIT ||
+            mode.height > X12_MONITOR_LIMIT) continue;
+        uint32_t j = 0;
+        while (j < count && !same_display_mode(modes[j], mode)) j++;
+        if (j == count) modes[count++] = mode;
+    }
+    drmModeFreeConnector(conn);
+    return count;
+}
+
+static int apply_output_mode(struct output *o, drmModeModeInfo *mode, uint32_t fb_id) {
+    if (!atomic_ok || !o->plane_id) {
+        return drmModeSetCrtc(card_fd, o->crtc_id, fb_id, 0, 0,
+                              mode ? &o->conn_id : NULL, mode ? 1 : 0, mode) == 0;
+    }
+    drmModeAtomicReqPtr req = drmModeAtomicAlloc();
+    if (!req) return 0;
+    uint32_t blob = 0;
+    int ok = 0;
+    if (mode && drmModeCreatePropertyBlob(card_fd, mode, sizeof *mode, &blob)) goto done;
+    uint32_t w = mode ? mode->hdisplay : 0, h = mode ? mode->vdisplay : 0;
+    const struct { uint32_t object, property; uint64_t value; } props[] = {
+        {o->conn_id, obj_prop(DRM_MODE_OBJECT_CONNECTOR, o->conn_id, "CRTC_ID"),
+         mode ? o->crtc_id : 0},
+        {o->crtc_id, obj_prop(DRM_MODE_OBJECT_CRTC, o->crtc_id, "ACTIVE"), mode != NULL},
+        {o->crtc_id, obj_prop(DRM_MODE_OBJECT_CRTC, o->crtc_id, "MODE_ID"), blob},
+        {o->plane_id, pl_props.crtc_id, mode ? o->crtc_id : 0},
+        {o->plane_id, pl_props.fb_id, fb_id},
+        {o->plane_id, pl_props.src_x, 0},
+        {o->plane_id, pl_props.src_y, 0},
+        {o->plane_id, pl_props.src_w, (uint64_t)w << 16},
+        {o->plane_id, pl_props.src_h, (uint64_t)h << 16},
+        {o->plane_id, obj_prop(DRM_MODE_OBJECT_PLANE, o->plane_id, "CRTC_X"), 0},
+        {o->plane_id, obj_prop(DRM_MODE_OBJECT_PLANE, o->plane_id, "CRTC_Y"), 0},
+        {o->plane_id, obj_prop(DRM_MODE_OBJECT_PLANE, o->plane_id, "CRTC_W"), w},
+        {o->plane_id, obj_prop(DRM_MODE_OBJECT_PLANE, o->plane_id, "CRTC_H"), h},
+    };
+    for (size_t i = 0; i < sizeof props / sizeof props[0]; i++)
+        if (!props[i].property ||
+            drmModeAtomicAddProperty(req, props[i].object, props[i].property, props[i].value) < 0)
+            goto done;
+    ok = !drmModeAtomicCommit(card_fd, req, DRM_MODE_ATOMIC_TEST_ONLY | DRM_MODE_ATOMIC_ALLOW_MODESET, NULL) &&
+         !drmModeAtomicCommit(card_fd, req, DRM_MODE_ATOMIC_ALLOW_MODESET, NULL);
+done:
+    if (blob) drmModeDestroyPropertyBlob(card_fd, blob);
+    drmModeAtomicFree(req);
+    return ok;
+}
+
+static int kms_configure_output(const struct x12_monitor_request *req) {
+    struct x12_monitor_mode want = req->mode;
+    int enable = want.width && want.height && want.refresh_millihz;
+    if (!enable && (want.width || want.height || want.refresh_millihz)) return 0;
+    if (enable && (req->x < 0 || req->y < 0 ||
+        (uint64_t)req->x + want.width > X12_MONITOR_LIMIT ||
+        (uint64_t)req->y + want.height > X12_MONITOR_LIMIT)) return 0;
+
+    drmModeConnector *conn = mode_connector(req->output);
+    if (!conn) return 0;
+    struct output *o = &outs[req->output];
+    drmModeModeInfo next = {0};
+    for (int i = 0; enable && i < conn->count_modes; i++) {
+        if (same_display_mode(want, display_mode(&conn->modes[i]))) {
+            next = conn->modes[i];
+            break;
+        }
+    }
+    drmModeFreeConnector(conn);
+    if (enable && !next.hdisplay) return 0;
+    if (!enable && o->disabled) return 1;
+
+    uint64_t deadline = now_ns() + 300000000;
+    while (kms_frame_wait_ms()) {
+        struct pollfd p = {.fd = card_fd, .events = POLLIN};
+        if (now_ns() >= deadline || poll(&p, 1, 25) < 0 ||
+            ((p.revents & POLLIN) && drmHandleEvent(card_fd, &evctx))) return 0;
+    }
+    if (enable && !o->disabled && same_display_mode(want, display_mode(&o->mode))) {
+        if (req->x == o->x && req->y == o->y) return 1;
+    } else {
+        struct dumb_bo buffers[2] = {0};
+        for (int i = 0; enable && i < 2; i++) {
+            if (dumb_alloc(card_fd, &buffers[i], want.width, want.height)) goto failed;
+            fill_black(&buffers[i], want.width, want.height);
+        }
+        cursor_reset();
+        repaint_after_resume = 1;
+        if (!apply_output_mode(o, enable ? &next : NULL, buffers[0].fb_id)) goto failed;
+        for (int i = 0; i < 2; i++) {
+            dumb_free(card_fd, &o->slot[i]);
+            o->slot[i] = buffers[i];
+        }
+        if (so_front[req->output]) {
+            struct so_fb *old = so_front[req->output];
+            push_event(X12_SCANOUT_REPLACED, old->cookie, now_ns(), req->output);
+            so_free(old);
+            so_front[req->output] = NULL;
+        }
+        o->front = 0;
+        o->disabled = !enable;
+        if (enable) {
+            o->mode = next;
+            vrr_start(o);
+        }
+        goto changed;
+failed:
+        for (int i = 0; i < 2; i++) dumb_free(card_fd, &buffers[i]);
+        fprintf(stderr, "kms: mode change refused on %s\n", o->name);
+        return 0;
+    }
+changed:
+    if (enable) {
+        o->x = req->x;
+        o->y = req->y;
+    }
+    pres_tested[0] = pres_tested[1] = 0;
+    push_out_event(X12_OUTPUT_CHANGED, req->output);
+    fprintf(stderr, "kms: %s %ux%u at %u mHz origin=%d,%d\n",
+            o->name, want.width, want.height, want.refresh_millihz, o->x, o->y);
     return 1;
 }
 
@@ -1416,28 +1939,27 @@ static int prop_get(uint32_t obj_type, uint32_t obj, const char *name,
     return rc;
 }
 
-static int prop_set(uint32_t obj_type, uint32_t obj, const char *name,
-                    uint64_t val) {
-    drmModeObjectPropertiesPtr p =
-        drmModeObjectGetProperties(card_fd, obj, obj_type);
-    if (!p) {
-        return -1;
-    }
+static int set_vrr_property(struct output *o, int value) {
+    uint32_t id = obj_prop(DRM_MODE_OBJECT_CRTC, o->crtc_id, "VRR_ENABLED");
+    if (!id) return -1;
+    if (!atomic_ok)
+        return drmModeObjectSetProperty(card_fd, o->crtc_id, DRM_MODE_OBJECT_CRTC,
+                                        id, value);
+    drmModeAtomicReqPtr rq = drmModeAtomicAlloc();
+    if (!rq) return -1;
     int rc = -1;
-    for (uint32_t i = 0; i < p->count_props; i++) {
-        drmModePropertyPtr pr = drmModeGetProperty(card_fd, p->props[i]);
-        if (pr && strcmp(pr->name, name) == 0) {
-            rc = drmModeObjectSetProperty(card_fd, obj, pr->prop_id, val,
-                                          pr->flags);
-            drmModeFreeProperty(pr);
-            break;
-        }
-        if (pr) {
-            drmModeFreeProperty(pr);
-        }
-    }
-    drmModeFreeObjectProperties(p);
+    if (drmModeAtomicAddProperty(rq, o->crtc_id, id, value) >= 0 &&
+        !drmModeAtomicCommit(card_fd, rq, DRM_MODE_ATOMIC_TEST_ONLY, NULL))
+        rc = drmModeAtomicCommit(card_fd, rq, 0, NULL);
+    drmModeAtomicFree(rq);
     return rc;
+}
+
+static void vrr_restore(struct output *o) {
+    if (o->vrr_saved) {
+        (void)set_vrr_property(o, o->vrr_original);
+        o->vrr_saved = 0;
+    }
 }
 
 // the panel advertises its refresh window in the edid range limits
@@ -1456,15 +1978,16 @@ static int edid_vrr_range(uint32_t conn_id, int *min_millihz,
     }
     int rc = 0;
     const uint8_t *e = b->data;
-    // monitor descriptors start at byte 54 of every 128 byte block
-    for (size_t blk = 1; blk * 128 < b->length && !rc; blk++) {
-        const uint8_t *d = e + blk * 128 + 54;
-        for (int k = 0; k < 4; k++, d += 18) {
-            if (d[0] == 0 && d[1] == 0 && d[2] == 0 && d[3] == 0xFD &&
-                d[5] > 0 && d[6] >= d[5]) {
+    // Range limits live in the base EDID, not at a fixed CTA offset.
+    if (b->length >= 128 && e) {
+        for (int i = 54; i <= 108; i += 18) {
+            const uint8_t *d = e + i;
+            if (!d[0] && !d[1] && !d[2] && d[3] == 0xfd && !d[4] &&
+                d[5] > 0 && d[6] > d[5]) {
                 *min_millihz = d[5] * 1000;
                 *max_millihz = d[6] * 1000;
                 rc = 1;
+                break;
             }
         }
     }
@@ -1489,28 +2012,8 @@ static int kms_output_vrr(int out, uint32_t *min_millihz,
         *max_millihz = (uint32_t)mx;
         return 1;
     }
-    // no range descriptor: the mode list bounds the window instead
-    mn = -1;
-    mx = 0;
-    drmModeConnector *conn =
-        drmModeGetConnector(card_fd, outs[out].conn_id);
-    if (conn) {
-        for (int i = 0; i < conn->count_modes; i++) {
-            int hz = mode_millihz(&conn->modes[i]);
-            if (hz > 0 && (mn < 0 || hz < mn)) {
-                mn = hz;
-            }
-            if (hz > mx) {
-                mx = hz;
-            }
-        }
-        drmModeFreeConnector(conn);
-    }
-    if (mn < 0) {
-        return 0;
-    }
-    *min_millihz = (uint32_t)mn;
-    *max_millihz = (uint32_t)mx;
+    // Fixed mode timings cannot establish an adaptive refresh interval.
+    *min_millihz = *max_millihz = 0;
     return 1;
 }
 
@@ -1524,11 +2027,25 @@ static int kms_set_vrr(int out, int enable) {
         !capable) {
         return -1;
     }
-    if (prop_set(DRM_MODE_OBJECT_CRTC, outs[out].crtc_id, "VRR_ENABLED",
-                 enable ? 1 : 0) != 0) {
-        return -1;
+    struct output *o = &outs[out];
+    uint64_t previous = 0;
+    if (seat_paused || prop_get(DRM_MODE_OBJECT_CRTC, o->crtc_id,
+                                 "VRR_ENABLED", &previous)) return -1;
+    if (!!previous == !!enable) return 0;
+    if (set_vrr_property(o, !!enable)) return -1;
+    if (!o->vrr_saved) {
+        o->vrr_original = !!previous;
+        o->vrr_saved = 1;
     }
+    fprintf(stderr, "kms backend: %s VRR_ENABLED=%d\n", o->name, !!enable);
     return 0;
+}
+
+static void vrr_start(struct output *o) {
+    o->in_fence = obj_prop(DRM_MODE_OBJECT_PLANE, o->plane_id, "IN_FENCE_FD");
+    const char *want = getenv("X12_VRR");
+    if (want && !strcmp(want, "1") && kms_set_vrr((int)(o - outs), 1))
+        fprintf(stderr, "kms backend: %s VRR unavailable\n", o->name);
 }
 
 // any drm change rechecks the connectors: cables that left take their
@@ -1622,10 +2139,16 @@ static int kms_output_poll(struct x12_output_event *ev) {
     return 1;
 }
 
+static int kms_event_fd(void) {
+    return seat_paused ? -1 : card_fd;
+}
+
 static void kms_pump(void) {
     // the seat drains its signals first: a pause may land here and
     // the rest of the turn must stay off the fd
+    int was_paused = seat_paused;
     x12_seat_pump(seat);
+    if (was_paused != seat_paused) x12_input_active(!seat_paused);
     if (seat_paused) {
         return;
     }
@@ -1635,8 +2158,38 @@ static void kms_pump(void) {
     drain_udev();
 }
 
+static int kms_repaint(void) {
+    int need = repaint_after_resume && !seat_paused;
+    if (need) repaint_after_resume = 0;
+    return need;
+}
+
 static int kms_halt_requested(void) {
     return 0;
+}
+
+// Test exactly the state we will submit. Legacy hosts keep page flips.
+static int direct_flip(struct output *o, uint32_t fb_id, struct so_fb *tag) {
+    if (!atomic_ok)
+        return drmModePageFlip(card_fd, o->crtc_id, fb_id, DRM_MODE_PAGE_FLIP_EVENT, tag);
+    if (!o->plane_id) return -1;
+    drmModeAtomicReqPtr rq = drmModeAtomicAlloc();
+    if (!rq) return -1;
+    uint32_t ids[] = {pl_props.fb_id, pl_props.crtc_id, pl_props.src_x,
+                      pl_props.src_y, pl_props.src_w, pl_props.src_h};
+    uint64_t vals[] = {fb_id, o->crtc_id, 0, 0, (uint64_t)o->mode.hdisplay << 16,
+                       (uint64_t)o->mode.vdisplay << 16};
+    int rc = -1;
+    for (size_t i = 0; i < sizeof ids / sizeof ids[0]; i++) {
+        if (!ids[i] || drmModeAtomicAddProperty(rq, o->plane_id, ids[i], vals[i]) < 0)
+            goto done;
+    }
+    if (!drmModeAtomicCommit(card_fd, rq, DRM_MODE_ATOMIC_TEST_ONLY, NULL))
+        rc = drmModeAtomicCommit(card_fd, rq, DRM_MODE_ATOMIC_NONBLOCK |
+                                  DRM_MODE_PAGE_FLIP_EVENT, tag);
+done:
+    drmModeAtomicFree(rq);
+    return rc;
 }
 
 static int kms_scanout(const struct x12_scanout_req *req) {
@@ -1645,10 +2198,14 @@ static int kms_scanout(const struct x12_scanout_req *req) {
         // what a dark vt wants
         return 0;
     }
-    if (!req || req->dmabuf_fd < 0) {
+    if (ppm_path[0] || getenv("X12_NO_SCANOUT") || !req || req->dmabuf_fd < 0) {
         return 0;
     }
-    if (req->out < 0 || req->out >= n_out_slots || !outs[req->out].live) {
+    if (req->out < 0 || req->out >= n_out_slots || !output_active(&outs[req->out])) {
+        return 0;
+    }
+    pres_wait();
+    if (pres_pending >= 0) {
         return 0;
     }
     struct output *o = &outs[req->out];
@@ -1695,8 +2252,7 @@ static int kms_scanout(const struct x12_scanout_req *req) {
         drmIoctl(card_fd, DRM_IOCTL_GEM_CLOSE, &gc);
         return 0;
     }
-    if (drmModePageFlip(card_fd, o->crtc_id, fb_id, DRM_MODE_PAGE_FLIP_EVENT,
-                        b) != 0) {
+    if (direct_flip(o, fb_id, b) != 0) {
         fprintf(stderr, "x12-server: scanout flip failed on %s: %s\n",
                 o->name, strerror(errno));
         drmModeRmFB(card_fd, fb_id);
@@ -1729,13 +2285,23 @@ static int kms_scanout_poll(struct x12_scanout_event *ev) {
 const struct x12_backend_ops x12_backend_kms = {
     .init = kms_init,
     .get_size = kms_get_size,
+    .repaint_requested = kms_repaint,
     .present = kms_present,
+    .render_node = kms_render_node,
+    .frame_wait_ms = kms_frame_wait_ms,
+    .gpu_slot_ready = kms_gpu_slot_ready,
+    .modifier_supported = kms_modifier_supported,
+    .can_fence = kms_can_fence,
+    .cursor = kms_cursor,
     .present_gpu = kms_present_gpu,
     .output_count = kms_output_count,
     .output_info = kms_output_info,
+    .output_modes = kms_output_modes,
+    .configure_output = kms_configure_output,
     .output_vrr = kms_output_vrr,
     .set_vrr = kms_set_vrr,
     .output_poll = kms_output_poll,
+    .event_fd = kms_event_fd,
     .pump = kms_pump,
     .halt_requested = kms_halt_requested,
     .shutdown = kms_destroy,

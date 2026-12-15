@@ -16,14 +16,13 @@
 //   /proc parent chain
 //
 // request policy beyond the cloak:
-//   QueryTree on root lists only your own toplevels and the parent
-//   field of a framed window lies and says root - a window believes
-//   it sits alone on the screen
+//   QueryTree lists only visible children. In desktop mode, an app
+//   can follow its window's frame to keep its root geometry current.
 //   QueryPointer reports motion only inside your own windows and
 //   refuses the root query, xeyes stops following the cursor the
 //   moment it leaves the eye window
 //   TranslateCoords maps through the same "alone on the screen" lie
-//   GetImage on root is the screencopy privilege, manager only
+//   GetImage on root is the screencopy privilege, manager or capture cookie
 //   QueryKeymap lies an empty map
 //   SendEvent client messages may follow the manager channel (the
 //   ewmh request path), synthetic input is manager only
@@ -42,6 +41,8 @@
 #include <string.h>
 #include <unistd.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
+#include <limits.h>
 #include <sys/types.h>
 #include <X11/X.h>
 #include <X11/Xproto.h>
@@ -51,6 +52,12 @@
 #include "dixstruct.h"
 #include "scrnintstr.h"
 #include "windowstr.h"
+#include "propertyst.h"
+#include "selection.h"
+#include "extnsionst.h"
+#include <X11/extensions/shmproto.h>
+#include <X11/extensions/damageproto.h>
+#include <X11/Xatom.h>
 #include "inputstr.h"
 #include "input.h"
 #include "inpututils.h"
@@ -62,7 +69,7 @@
 #include "os/osdep.h"
 
 #define SAME_SCREENS(a, b) \
-    ((a).pScreen == (b).pScreen && (a).depth == (b).depth)
+    ((a).pScreen == (b).pScreen)
 
 // the dix request procs have no public header, they live in the
 // dispatch tables
@@ -92,10 +99,120 @@ static struct iso_pp iso_pp[64];
 
 // the wrapped request procs
 static int (*orig_query_tree)(ClientPtr);
-static int (*orig_translate_coords)(ClientPtr);
 static int (*orig_send_event)(ClientPtr);
 static int (*orig_change_window_attributes)(ClientPtr);
+static int desktop_coords;
+// Application cookies group sibling X11 connections. Capture-enabled
+// launches get their own group, distinct from an ordinary app launch.
+#define X12_COOKIE_BYTES 16
+#define X12_APP_GROUPS 8
+static unsigned char app_keys[X12_APP_GROUPS][X12_COOKIE_BYTES];
+static unsigned char share_keys[X12_APP_GROUPS][X12_COOKIE_BYTES];
+static unsigned char obs_key[1][X12_COOKIE_BYTES];
+static size_t app_count, share_count, obs_count;
+
+static const void *
+client_cookie(ClientPtr client)
+{
+    const char *name;
+    char *data;
+    unsigned short name_len, len;
+
+    if (!AuthorizationFromID(AuthorizationIDOfClient(client), &name_len, &name,
+                             &len, &data) ||
+        name_len != 18 || memcmp(name, "MIT-MAGIC-COOKIE-1", 18) ||
+        len != X12_COOKIE_BYTES)
+        return NULL;
+    return data;
+}
+
+static int
+has_cookie(const void *cookie, const unsigned char keys[][X12_COOKIE_BYTES],
+           size_t count)
+{
+    if (!cookie) return 0;
+    for (size_t i = 0; i < count; i++)
+        if (!memcmp(cookie, keys[i], X12_COOKIE_BYTES))
+            return 1;
+    return 0;
+}
+
+static int
+same_app(ClientPtr a, ClientPtr b)
+{
+    if ((!app_count && !share_count) || !b || b->clientGone ||
+        AuthorizationIDOfClient(a) != AuthorizationIDOfClient(b))
+        return 0;
+
+    const void *cookie = client_cookie(a);
+    return has_cookie(cookie, app_keys, app_count) ||
+           has_cookie(cookie, share_keys, share_count);
+}
+
+static int
+capture_client(ClientPtr client)
+{
+    if (!obs_count && !share_count) return 0;
+    const void *cookie = client_cookie(client);
+    return has_cookie(cookie, obs_key, obs_count) ||
+           has_cookie(cookie, share_keys, share_count);
+}
+
+static int
+capture_root_access(ClientPtr client)
+{
+    if (!obs_count && !share_count) return 0;
+    if (client->majorOp != X_GetImage) {
+        ExtensionEntry *shm = CheckExtension("MIT-SHM");
+        ExtensionEntry *damage = CheckExtension("DAMAGE");
+        if (damage && client->majorOp == damage->base &&
+            client->minorOp == X_DamageCreate)
+            return capture_client(client);
+        if (!shm || client->majorOp != shm->base ||
+            client->minorOp != X_ShmGetImage)
+            return 0;
+    }
+    int allowed = capture_client(client);
+    static int logged[2];
+    if (!logged[allowed]) {
+        logged[allowed] = 1;
+        ErrorF("X12 capture: root read %s\n", allowed ? "authorized" : "denied");
+    }
+    return allowed;
+}
 static int (*orig_grab_server)(ClientPtr);
+
+static pid_t iso_peer_pid(ClientPtr client);
+
+// one denial line per process: a toolkit that lost a root event mask
+// or a root grab sees the refusal as an x error and may silently
+// misrender - the session log must name the offender
+static void
+iso_log_denial(ClientPtr client, const char *what)
+{
+    static pid_t last_pid;
+    static char last_what[32];
+    pid_t pid = iso_peer_pid(client);
+
+    if (pid > 0 && pid == last_pid && !strcmp(last_what, what)) {
+        return;
+    }
+    char path[64], comm[64];
+    comm[0] = 0;
+    snprintf(path, sizeof(path), "/proc/%d/comm", (int)pid);
+    FILE *f = fopen(path, "r");
+    if (f) {
+        if (fgets(comm, sizeof(comm), f))
+            comm[strcspn(comm, "\n")] = 0;
+        fclose(f);
+    }
+    ErrorF("X12: %s denied for %s (pid %d)\n", what,
+           comm[0] ? comm : "unknown", (int)pid);
+    if (pid > 0) {
+        last_pid = pid;
+        snprintf(last_what, sizeof(last_what), "%s", what);
+    }
+}
 
 static pid_t
 iso_peer_pid(ClientPtr client)
@@ -236,6 +353,13 @@ iso_view_all(ClientPtr client)
     return ic && (ic->grant_env || ic->grant_mgr);
 }
 
+Bool
+x12_isolate_display_control(void)
+{
+    ClientPtr client = GetCurrentClient();
+    return !client || client == serverClient || iso_view_all(client);
+}
+
 // the pid behind a client index, 0 when the client is gone or came in
 // over a transport without peer credentials
 static pid_t
@@ -266,6 +390,7 @@ iso_window_visible(ClientPtr client, WindowPtr w)
     if (owner == client->index) {
         return 1;
     }
+    if (owner>0 && owner<MAXCLIENTS && same_app(client,clients[owner])) return 1;
     pid_t owner_pid = iso_pid_of_index(owner);
     if (owner_pid == 0 || client->index < 0) {
         return 0;               // unknown owner, fail closed
@@ -320,6 +445,149 @@ iso_send_channel(ClientPtr client, WindowPtr w)
     return iso_view_all(clients[owner]);
 }
 
+// GTK watches the WM's EWMH support window before enabling client-side
+// dragging. Only accept the window named by the root and owned by the WM.
+static int
+wm_support(WindowPtr w)
+{
+    int idx = CLIENT_ID(w->drawable.id);
+    if (idx <= 0 || idx >= MAXCLIENTS || !clients[idx] ||
+        !iso_view_all(clients[idx])) return 0;
+    Atom check = MakeAtom("_NET_SUPPORTING_WM_CHECK", sizeof("_NET_SUPPORTING_WM_CHECK")-1, FALSE);
+    for (PropertyPtr p = wUserProps(w->drawable.pScreen->root); p; p = p->next)
+        if (p->propertyName == check && p->type == XA_WINDOW && p->format == 32 &&
+            p->size == 1 && p->data && *(CARD32 *)p->data == w->drawable.id)
+            return 1;
+    return 0;
+}
+
+// Chromium follows ReparentNotify with geometry queries and a structure
+// subscription on the frame. The root redirect owner creates the frame,
+// and only a client with a window directly inside it can track its bounds.
+static Bool
+desktop_frame(ClientPtr client, WindowPtr frame)
+{
+    if (!desktop_coords || !frame->parent || frame->parent->parent)
+        return FALSE;
+    int owner = CLIENT_ID(frame->drawable.id);
+    if (owner <= 0 || owner >= MAXCLIENTS || !clients[owner])
+        return FALSE;
+    struct iso_client *wm = iso_client(clients[owner]);
+    if (!wm || !wm->grant_mgr)
+        return FALSE;
+    for (WindowPtr child = frame->firstChild; child; child = child->nextSib)
+        if (CLIENT_ID(child->drawable.id) == client->index)
+            return TRUE;
+    return FALSE;
+}
+
+// Only the rescue binary alongside the installed X server may inspect
+// WM_CLASS to locate a hidden Telegram window. No image or title access.
+static int
+rescue_peer(ClientPtr client)
+{
+    char file[PATH_MAX], peer[64];
+    struct stat expected, actual;
+    ssize_t n = readlink("/proc/self/exe", file, sizeof(file)-1);
+    if (n <= 0 || n >= (ssize_t)sizeof(file)-1) return 0;
+    file[n] = 0;
+    char *base = strrchr(file, '/');
+    if (!base || (base-file)+sizeof("/x12-rescue") > sizeof(file)) return 0;
+    strcpy(base,"/x12-rescue");
+    snprintf(peer,sizeof(peer),"/proc/%ld/exe",(long)iso_peer_pid(client));
+    return stat(file,&expected)==0 && stat(peer,&actual)==0 &&
+           expected.st_dev==actual.st_dev && expected.st_ino==actual.st_ino;
+}
+
+// A conversion authorizes the current selection owner to answer on
+// just the requested window/property. The grant dies with the window.
+// A requestor may ask for TARGETS and text without waiting between requests.
+// Bound storage per window. Reusing the same property supersedes its grant.
+#define CONVERSION_SLOTS 4
+static DevPrivateKeyRec conversion_key;
+static int (*orig_convert)(ClientPtr);
+struct conversion {
+    Atom selection, target, property;
+    XID owner;
+    CARD32 expires;
+    TimeStamp change;
+};
+
+static int
+iso_convert(ClientPtr client)
+{
+    REQUEST(xConvertSelectionReq);
+    REQUEST_SIZE_MATCH(xConvertSelectionReq);
+    WindowPtr w;
+    Selection *sel;
+    int rc = orig_convert(client);
+    if (rc != Success || CLIENT_ID(stuff->requestor) != client->index ||
+        (stuff->selection != XA_PRIMARY &&
+         stuff->selection != MakeAtom("CLIPBOARD",9,FALSE)) ||
+        dixLookupWindow(&w,stuff->requestor,client,DixSetAttrAccess) != Success ||
+        dixLookupSelection(&sel,stuff->selection,client,DixReadAccess) != Success ||
+        !sel->window) return rc;
+    struct conversion *c = dixLookupPrivate(&w->devPrivates,&conversion_key);
+    Atom prop = stuff->property ? stuff->property : stuff->target;
+    CARD32 now = GetTimeInMillis();
+    int slot = 0;
+    for (int i=0; i<CONVERSION_SLOTS; i++) {
+        if (c[i].property==prop) {
+            slot=i;
+            break;
+        }
+        if (!c[i].owner || (INT32)(c[i].expires-now)<=0 ||
+            (c[slot].owner && (INT32)(c[i].expires-c[slot].expires)<0))
+            slot=i;
+    }
+    c[slot] = (struct conversion){stuff->selection,stuff->target,prop,
+        sel->window,now+10000,sel->lastTimeChanged};
+    return rc;
+}
+
+static struct conversion *
+conversion_match(ClientPtr client, WindowPtr w, struct conversion *c)
+{
+    if (!c->owner || (INT32)(c->expires-GetTimeInMillis()) <= 0) return NULL;
+    Selection *sel;
+    if (dixLookupSelection(&sel,c->selection,client,DixReadAccess) != Success ||
+        sel->client != client || sel->window != c->owner ||
+        CompareTimeStamps(sel->lastTimeChanged,c->change)!=SAMETIME) return NULL;
+    switch (client->majorOp) {
+    case X_GetGeometry:
+    case X_QueryTree:
+    case X_GetWindowAttributes:
+        return c;
+    case X_ChangeProperty: {
+        xChangePropertyReq *q=client->requestBuffer;
+        if (client->req_len >= sizeof(*q)/4 && q->window==w->drawable.id &&
+            q->property==c->property && q->mode==PropModeReplace) return c;
+        break;
+    }
+    case X_SendEvent: {
+        xSendEventReq *q=client->requestBuffer;
+        if (client->req_len==sizeof(*q)/4 && q->event.u.u.type==SelectionNotify &&
+            !q->propagate && !q->eventMask && q->destination==w->drawable.id &&
+            q->event.u.selectionNotify.requestor==q->destination &&
+            q->event.u.selectionNotify.selection==c->selection &&
+            q->event.u.selectionNotify.target==c->target &&
+            (!q->event.u.selectionNotify.property ||
+             q->event.u.selectionNotify.property==c->property)) return c;
+        break;
+    }
+    }
+    return NULL;
+}
+
+static struct conversion *
+conversion_reply(ClientPtr client, WindowPtr w)
+{
+    struct conversion *c = dixLookupPrivate(&w->devPrivates,&conversion_key);
+    for (int i=0; i<CONVERSION_SLOTS; i++)
+        if (c[i].owner && conversion_match(client,w,&c[i])) return &c[i];
+    return NULL;
+}
+
 // the lookup cloak: every window lookup of dix funnels through this
 // hook with the access mode the request asked for
 static void
@@ -347,7 +615,7 @@ iso_resource(CallbackListPtr *pcbl, void *priv, void *data)
         // the root stays visible, but screen reads and root grabs are
         // privileges the manager holds
         if (!iso_view_all(client)) {
-            if (rec->access_mode & DixReadAccess) {
+            if ((rec->access_mode & DixReadAccess) && !capture_root_access(client)) {
                 rec->status = BadAccess;
             }
             if ((rec->access_mode & DixSetAttrAccess) &&
@@ -355,20 +623,58 @@ iso_resource(CallbackListPtr *pcbl, void *priv, void *data)
                  client->majorOp == X_GrabKeyboard ||
                  client->majorOp == X_GrabButton ||
                  client->majorOp == X_GrabKey)) {
+                iso_log_denial(client, "root grab");
                 rec->status = BadAccess;
             }
         }
         return;
     }
 
+    // ProcDestroyWindow first authorizes the target, then looks up
+    // its WM frame with DixRemoveAccess. Only the child is destroyed.
+    if (desktop_coords && client->majorOp == X_DestroyWindow &&
+        rec->access_mode == DixRemoveAccess) return;
+    if (desktop_coords && client->majorOp == X_GetProperty &&
+        client->req_len == sizeof(xGetPropertyReq)/4) {
+        xGetPropertyReq *q = client->requestBuffer;
+        if (!q->delete && q->property == XA_WM_CLASS && rescue_peer(client)) return;
+        if (!q->delete && wm_support(w) &&
+            (q->property == MakeAtom("_NET_SUPPORTING_WM_CHECK", sizeof("_NET_SUPPORTING_WM_CHECK")-1, FALSE) ||
+             q->property == MakeAtom("_NET_WM_NAME", 12, FALSE))) return;
+    }
+    if ((client->majorOp == X_GetGeometry && rec->access_mode == DixGetAttrAccess) ||
+        (client->majorOp == X_QueryTree && rec->access_mode == DixListAccess)) {
+        if (desktop_frame(client, w))
+            return;
+    }
+    if (desktop_coords && client->majorOp == X_ChangeWindowAttributes &&
+        client->req_len == sizeof(xChangeWindowAttributesReq)/4 + 1) {
+        xChangeWindowAttributesReq *q = client->requestBuffer;
+        if (q->valueMask == CWEventMask) {
+            CARD32 events = *(CARD32 *)(q + 1);
+            if (!(events & ~(StructureNotifyMask | PropertyChangeMask)) &&
+                wm_support(w)) return;
+            if (rec->access_mode == DixReceiveAccess &&
+                !(events & ~StructureNotifyMask) && desktop_frame(client, w))
+                return;
+        }
+    }
+    // A renderer child (e.g. Electron) may query its own parent's window
+    // attributes. Keep unrelated windows and image contents isolated.
+    if (desktop_coords && client->majorOp == X_GetWindowAttributes) {
+        pid_t owner = iso_pid_of_index(CLIENT_ID(w->drawable.id));
+        struct iso_client *ic = iso_client(client);
+        if (ic && owner > 1 && iso_is_descendant(ic->pid, owner)) return;
+    }
+    if (desktop_coords && orig_convert && conversion_reply(client,w)) return;
     if (!iso_window_visible(client, w)) {
         // BadValue maps to the type error value, BadWindow for windows
         rec->status = BadValue;
     }
 }
 
-// QueryTree lists only your own children and claims the root is the
-// parent of your toplevels - the window believes it is unframed
+// QueryTree lists visible children. Keep its parent consistent with
+// ReparentNotify and GetGeometry for a tracked desktop frame.
 static int
 iso_query_tree(ClientPtr client)
 {
@@ -409,7 +715,7 @@ iso_query_tree(ClientPtr client)
     if (!pParent) {
         parent_id = None;
     }
-    else if (iso_view_all(client) || iso_window_visible(client, pParent)) {
+    else if (iso_window_visible(client, pParent) || desktop_frame(client, pParent)) {
         parent_id = pParent->drawable.id;
     }
     else {
@@ -475,10 +781,31 @@ iso_query_pointer(ClientPtr client)
         .sameScreen = xFalse
     };
 
-    if (ic && (ic->grant_env || ic->grant_mgr)) {
+    if ((ic && (ic->grant_env || ic->grant_mgr)) ||
+        (!pWin->parent && capture_client(client))) {
         show = 1;               // the manager answer is the true one
     }
-    else if (pWin->parent != NULL &&
+    else if (desktop_coords && pSprite->hot.pScreen == pWin->drawable.pScreen &&
+             pSprite->win && pSprite->win->parent &&
+             CLIENT_ID(pSprite->win->drawable.id) != 0 &&
+             iso_window_visible(client, pSprite->win)) {
+        WindowPtr top = iso_own_toplevel(client, pSprite->win);
+        if (!pWin->parent) {
+            show = 1;
+            rep.child = top->drawable.id;
+        } else {
+            for (t = pSprite->win; t; t = t->parent) {
+                if (t == pWin) { show = 1; break; }
+                if (t == top) break;
+                if (t->parent == pWin) rep.child = t->drawable.id;
+            }
+        }
+        if (show) {
+            rep.winX = pSprite->hot.x - pWin->drawable.x;
+            rep.winY = pSprite->hot.y - pWin->drawable.y;
+        }
+    }
+    else if (!desktop_coords && pWin->parent != NULL &&
              pSprite->hot.pScreen == pWin->drawable.pScreen) {
         int wx = pSprite->hot.x - pWin->drawable.x;
         int wy = pSprite->hot.y - pWin->drawable.y;
@@ -499,6 +826,7 @@ iso_query_pointer(ClientPtr client)
         }
     }
 
+    if (!show) { rep.rootX = rep.rootY = 0; rep.child = None; }
     if (show) {
         rep.sameScreen = xTrue;
         rep.mask = event_get_corestate(mouse, keyboard);
@@ -513,6 +841,13 @@ iso_query_pointer(ClientPtr client)
                     break;
                 }
             }
+        }
+        else if (!pWin->parent) {
+            // a root query by the capture viewer: the window relative
+            // answer is the root answer on a single screen, zero here
+            // put the obs cursor image in the top left corner
+            rep.winX = rep.rootX;
+            rep.winY = rep.rootY;
         }
     }
 
@@ -562,7 +897,7 @@ iso_translate_coords(ClientPtr client)
         y = pWin->drawable.y + stuff->srcY;
 
         ic = iso_client(client);
-        if (ic && !(ic->grant_env || ic->grant_mgr)) {
+        if (!desktop_coords && ic && !(ic->grant_env || ic->grant_mgr)) {
             WindowPtr root = pDst->drawable.pScreen->root;
             if (pDst == root) {
                 WindowPtr tl = iso_own_toplevel(client, pWin);
@@ -703,9 +1038,28 @@ iso_send_event(ClientPtr client)
         return rc;
     }
     if (pWin->parent == NULL && !iso_view_all(client)) {
+        // ICCCM 4.1.4 withdrawal of a client-owned window. Do not
+        // forward synthetic pointer or keyboard events to the root.
+        if (desktop_coords && etype == UnmapNotify && !stuff->propagate &&
+            stuff->eventMask == (SubstructureNotifyMask | SubstructureRedirectMask) &&
+            stuff->event.u.unmapNotify.event == w &&
+            !stuff->event.u.unmapNotify.fromConfigure) {
+            WindowPtr own;
+            Window id = stuff->event.u.unmapNotify.window;
+            if (CLIENT_ID(id) == client->index &&
+                dixLookupWindow(&own, id, client, DixGetAttrAccess) == Success &&
+                own->drawable.pScreen == pWin->drawable.pScreen)
+                return ProcSendEvent(client);
+        }
         // synthetic input at the root would land on whoever holds the
         // pointer next
         return BadAccess;
+    }
+    if (desktop_coords && orig_convert && etype==SelectionNotify) {
+        struct conversion *c=conversion_reply(client,pWin);
+        int result=ProcSendEvent(client);
+        if (c) c->owner=None;
+        return result;
     }
     return ProcSendEvent(client);
 }
@@ -716,8 +1070,7 @@ iso_send_event(ClientPtr client)
 static int
 iso_change_window_attributes(ClientPtr client)
 {
-    xChangeWindowAttributesReq *req;
-    CARD32 *values;
+    CARD32 *values, *event_mask = NULL;
     CARD32 evmask = 0;
     WindowPtr pWin;
     Mask forbidden;
@@ -727,8 +1080,7 @@ iso_change_window_attributes(ClientPtr client)
     REQUEST(xChangeWindowAttributesReq);
     REQUEST_AT_LEAST_SIZE(xChangeWindowAttributesReq);
 
-    req = (xChangeWindowAttributesReq *)client->requestBuffer;
-    rc = dixLookupWindow(&pWin, req->window, client, DixGetAttrAccess);
+    rc = dixLookupWindow(&pWin, stuff->window, client, DixGetAttrAccess);
     if (rc != Success || pWin->parent != NULL) {
         // foreign and own windows: the plain path, the cloak handles
         // the foreign case
@@ -740,24 +1092,26 @@ iso_change_window_attributes(ClientPtr client)
     // constants are bit values and not list indexes - walking them as
     // indexes missed the slot every time and no client ever became
     // the manager
-    values = (CARD32 *)(req + 1);
+    values = (CARD32 *)(stuff + 1);
     unsigned int maxv =
         (client->req_len * 4 - sizeof(xChangeWindowAttributesReq)) / 4;
     unsigned int seen = 0;
     for (bit = 0; bit < 15; bit++) {
-        if (req->valueMask & (1u << bit)) {
+        if (stuff->valueMask & (1u << bit)) {
             if (seen >= maxv) {
                 break;
             }
             if ((1u << bit) == CWEventMask) {
+                event_mask = values;
                 evmask = *values;
+                break;
             }
             values++;
             seen++;
         }
     }
 
-    if (req->valueMask & CWEventMask) {
+    if (stuff->valueMask & CWEventMask) {
         if (evmask & SubstructureRedirectMask) {
             claim = 1;
         }
@@ -771,8 +1125,17 @@ iso_change_window_attributes(ClientPtr client)
             Button1MotionMask | Button2MotionMask | Button3MotionMask |
             Button4MotionMask | Button5MotionMask | ButtonMotionMask |
             KeymapStateMask;
-        if ((req->valueMask & CWEventMask) && (evmask & forbidden)) {
-            return BadAccess;
+        if (event_mask && (evmask & forbidden)) {
+            if (!desktop_coords) {
+                iso_log_denial(client, "root event mask");
+                return BadAccess;
+            }
+            // Toolkits subscribe to root properties and input in one
+            // request. Keep their allowed events without delivering root input.
+            *event_mask = evmask & ~forbidden;
+            rc = orig_change_window_attributes(client);
+            *event_mask = evmask;
+            return rc;
         }
     }
 
@@ -800,16 +1163,49 @@ static int
 iso_grab_server(ClientPtr client)
 {
     if (!iso_view_all(client)) {
-        return BadAccess;
+        REQUEST_SIZE_MATCH(xReq);
+        // Desktop tray clients use this around selection queries. Do not
+        // give them the power to suspend unrelated clients.
+        return desktop_coords ? Success : BadAccess;
     }
     return orig_grab_server(client);
+}
+
+static size_t
+load_cookies(const char *variable, unsigned char keys[][X12_COOKIE_BYTES],
+             size_t capacity)
+{
+    const char *hex = getenv(variable);
+    const size_t key_len = 2 * X12_COOKIE_BYTES;
+    size_t len = hex ? strlen(hex) : 0;
+    size_t count = 0;
+    if (desktop_coords && len && len <= capacity * key_len &&
+        len % key_len == 0 && strspn(hex, "0123456789abcdef") == len) {
+        count = len / key_len;
+        for (size_t i = 0; i < count; i++)
+            for (size_t j = 0; j < X12_COOKIE_BYTES; j++)
+                sscanf(hex + key_len * i + 2 * j, "%2hhx", &keys[i][j]);
+    }
+    unsetenv(variable);
+    return count;
 }
 
 void
 x12_isolate_init(void)
 {
+    desktop_coords = getenv("X12_DESKTOP_COORDS") && !strcmp(getenv("X12_DESKTOP_COORDS"), "1");
+    obs_count = load_cookies("X12_CAPTURE_COOKIE", obs_key, 1);
+    app_count = load_cookies("X12_APP_COOKIES", app_keys, X12_APP_GROUPS);
+    share_count = load_cookies("X12_SHARE_COOKIES", share_keys, X12_APP_GROUPS);
     memset(iso_clients, 0, sizeof(iso_clients));
     memset(iso_pp, 0, sizeof(iso_pp));
+
+    orig_convert=NULL;
+    if (desktop_coords && dixRegisterPrivateKey(&conversion_key,PRIVATE_WINDOW,
+                                                CONVERSION_SLOTS*sizeof(struct conversion))) {
+        orig_convert=ProcVector[X_ConvertSelection];
+        ProcVector[X_ConvertSelection]=iso_convert;
+    }
 
     XaceRegisterCallback(XACE_RESOURCE_ACCESS, iso_resource, NULL);
 

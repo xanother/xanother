@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=X12 in a window
+Name[ru]=X12 в окне
+Exec=/usr/local/libexec/xanother-x12/x12-session
+TryExec=/usr/local/libexec/xanother-x12/x12-session
+Icon=video-display
+Categories=System;
+Terminal=false

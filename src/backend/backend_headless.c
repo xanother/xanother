@@ -15,6 +15,7 @@
 
 // the per head mode, heads tile left to right on top of it
 static uint32_t canvas_w = 640, canvas_h = 480;
+static uint32_t second_w, second_h, first_rate=60000, second_rate=60000;
 static const char *ppm_path;
 static int heads = 1;
 // hotplug state for the test bench, one head can go dark and come back
@@ -53,6 +54,15 @@ static int init(int argc, char **argv) {
         canvas_h = (uint32_t)strtoul(h, 0, 10);
     }
     ppm_path = p;
+    const char *pair = flag_value(argc,argv,"--mixed-pair");
+    if (pair) {
+        char extra;
+        if (!n || strcmp(n,"2") ||
+            sscanf(pair,"%ux%u,%u,%u%c",&second_w,&second_h,&first_rate,&second_rate,&extra)!=4 ||
+            !second_w || !second_h || second_w>8192 || second_h>8192 ||
+            first_rate<1000 || second_rate<1000 || first_rate>1000000 || second_rate>1000000)
+            return -1;
+    }
     if (n) {
         heads = (int)strtol(n, 0, 10);
     }
@@ -80,8 +90,12 @@ static void get_size(uint32_t *w, uint32_t *h) {
         *h = 0;
         return;
     }
-    *w = (uint32_t)(last - first + 1) * canvas_w;
+    *w = (uint32_t)(last+1) * canvas_w;
     *h = canvas_h;
+    if (second_w && last == 1) {
+        *w = canvas_w + second_w;
+        if (!head_live[0] || second_h > canvas_h) *h = second_h;
+    }
 }
 
 static void present(const uint32_t *fb, const struct x12_rect *rects,
@@ -138,11 +152,11 @@ static int output_info(int out, struct x12_out_info *info) {
     }
     info->x = out * (int32_t)canvas_w;
     info->y = 0;
-    info->width = canvas_w;
-    info->height = canvas_h;
+    info->width = second_w && out == 1 ? second_w : canvas_w;
+    info->height = second_h && out == 1 ? second_h : canvas_h;
     info->mm_width = 0;
     info->mm_height = 0;
-    info->refresh_millihz = 60000;
+    info->refresh_millihz = out == 1 ? second_rate : first_rate;
     info->name = names[out];
     info->live = 1;
     return 1;
@@ -192,7 +206,7 @@ static int host_command(const char *line) {
         return 1;
     }
     if (sscanf(line, "%15s %d", word, &n) == 2 &&
-        strcmp(word, "heads") == 0 && n >= 1 && n <= 4) {
+        strcmp(word, "heads") == 0 && !second_w && n >= 1 && n <= 4) {
         for (int i = n; i < heads; i++) {
             if (head_live[i]) {
                 head_live[i] = 0;
