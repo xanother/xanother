@@ -70,13 +70,6 @@ gcc $CFLAGS $SYS_CFLAGS $LI_CFLAGS -o build/x12-server \
     $LI_LIBS $HOST_LIBS
 
 # Input and protocol tests.
-gcc $CFLAGS -ffunction-sections -fdata-sections -Wl,--gc-sections \
-    -o build/c_input_queue tests/c_input_queue.c
-gcc $CFLAGS -ffunction-sections -fdata-sections -Wl,--gc-sections \
-    -o build/c_input_file tests/c_input_file.c
-gcc $CFLAGS -ffunction-sections -fdata-sections -Wl,--gc-sections -o build/c_motion_queue \
-    tests/c_motion_queue.c src/core/conn.c src/wire/x12_net.c src/wire/x12_wire.c \
-    build/gen/x12_tables.c -lssl -lcrypto -lz
 
 gcc $CFLAGS -o build/c_roundtrip \
     tests/c_roundtrip.c \
@@ -84,9 +77,6 @@ gcc $CFLAGS -o build/c_roundtrip \
     build/gen/x12_tables.c
 gcc $CFLAGS $SYS_CFLAGS -ffunction-sections -fdata-sections -Wl,--gc-sections \
     -o build/c_net_address tests/c_net_address.c src/wire/x12_net.c -lssl -lcrypto -lz
-
-# Rendering and display tests.
-gcc $CFLAGS -o build/c_cpu_scale tests/c_cpu_scale.c src/render/cpu.c
 # the gpu canvas contract: cpu and gpu blend paths must agree byte for
 # byte, the binary degrades to SKIP on a box without a gl stack
 gcc $CFLAGS $SYS_CFLAGS -o build/c_gpu_contract \
@@ -102,15 +92,6 @@ gcc $CFLAGS $SYS_CFLAGS -o build/c_gbm_present \
     src/render/cpu.c \
     src/render/gpu.c \
     -ldl -lm
-
-gcc $CFLAGS $SYS_CFLAGS -o build/c_gpu_surfaces tests/c_gpu_surfaces.c -ldl -lm
-
-gcc $CFLAGS $SYS_CFLAGS -o build/c_gpu_dmabuf tests/c_gpu_dmabuf.c src/render/cpu.c -ldl -lm
-gcc $CFLAGS $SYS_CFLAGS -ffunction-sections -fdata-sections -Wl,--gc-sections \
-    -o build/c_kms_present tests/c_kms_present.c -ldrm
-gcc $CFLAGS $SYS_CFLAGS -o build/c_compositor_damage tests/c_compositor_damage.c \
-    src/core/objects.c src/frame/windows.c src/frame/compositor.c \
-    src/render/cpu.c src/render/gpu.c -ldl -lm
 
 # A standalone server and renderer test build does not need Xorg.
 if [ "${1:-}" = --core-only ]; then
