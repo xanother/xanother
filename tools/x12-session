@@ -155,20 +155,31 @@ def login_state():
     return dict(line.split("=", 1) for line in result.stdout.splitlines() if "=" in line)
 
 
+# PAM services of the display managers that can start a wayland-sessions
+# entry. "<name>-autologin" and "gdm-password" match by their prefix.
+LOGIN_SERVICES = ("gdm", "sddm", "plasmalogin", "lightdm", "greetd", "ly")
+
+
+def login_service(name):
+    if name.endswith("-greeter"):
+        return False
+    return any(name == s or name.startswith(s + "-") for s in LOGIN_SERVICES)
+
+
 def await_login(log):
     deadline = time.monotonic() + 12
     while True:
         state = login_state()
-        if (not state.get("Service", "").startswith("gdm-") or
+        if (not login_service(state.get("Service", "")) or
                 state.get("Class") not in ("user", "user-early") or
                 state.get("Remote") != "no" or state.get("Seat") != "seat0" or
                 state.get("Type") == "x11"):
-            raise RuntimeError(f"Expected local GDM user login on seat0, got {state}")
+            raise RuntimeError(f"Expected local display manager login on seat0, got {state}")
         if state.get("Active") == "yes" and int(state.get("VTNr") or 0) > 0:
-            print("GDM login:", state, file=log, flush=True)
+            print("DM login:", state, file=log, flush=True)
             return
         if time.monotonic() >= deadline:
-            raise RuntimeError(f"GDM VT not active: {state}")
+            raise RuntimeError(f"Login VT not active: {state}")
         time.sleep(.2)
 
 
@@ -264,7 +275,7 @@ def start_kms(opts, log, managed, compat=False, readback=False, balanced=False, 
     if not (0 < w <= 8192 and 0 < h <= 8192):
         raise RuntimeError(f"Unusable KMS canvas {w}x{h}")
     if managed and not compat and gpu != 1:
-        raise RuntimeError("GPU canvas unavailable. Returning to GDM.")
+        raise RuntimeError("GPU canvas unavailable. Returning to the login screen.")
     return host, w, h
 
 
@@ -287,7 +298,7 @@ def run_session(args, tmp, log, server_control=None, bridge_control=None):
             raise RuntimeError("Install libinput development files and rebuild for KMS")
         if args.gdm:
             if os.getuid() == 0:
-                raise RuntimeError("GDM login must run as the desktop user")
+                raise RuntimeError("Display manager login must run as the desktop user, not root")
             await_login(log)
             rows = list(cards())
             print("DRM inventory:", rows, file=log, flush=True)
@@ -578,7 +589,8 @@ def main():
     parser.add_argument("--doctor", action="store_true", help="inspect build and DRM without taking the display")
     parser.add_argument("--trial", type=int, metavar="SECONDS",
                         help="end this test session automatically (10 to 300 seconds)")
-    parser.add_argument("--gdm", action="store_true", help="local GDM login with KMS and GPU")
+    parser.add_argument("--gdm", "--dm", dest="gdm", action="store_true",
+                        help="local display manager login with KMS and GPU")
     parser.add_argument("--kms", action="store_true", help="direct DRM session on a free seat")
     parser.add_argument("--size", default="1280x720", help="window mode WxH")
     mode = parser.add_mutually_exclusive_group()

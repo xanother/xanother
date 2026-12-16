@@ -25,11 +25,19 @@ libsystemd-dev libegl-dev libgles-dev libdrm-dev libgbm-dev libxkbcommon-dev lib
 libssl-dev zlib1g-dev
 meson ninja-build
 libpixman-1-dev x11proto-dev libxkbfile-dev libxfont-dev libxcvt-dev
-libepoxy-dev libglvnd-dev mesa-common-dev libgl1-mesa-dev libxshmfence-dev
+libepoxy-dev libglvnd-dev mesa-common-dev libgl1-mesa-dev libxshmfence-dev xtrans-dev
 libinput-dev
 ```
 
 `libinput-dev` is optional: a build without it compiles the seat input to a stub and `--evdev` stays the input path.
+
+Arch and derivatives (package names may differ between releases):
+
+```
+base-devel python python-yaml systemd-libs libglvnd mesa libdrm libxkbcommon
+openssl zlib meson ninja pixman xorgproto libxkbfile libxfont2 libxcvt libepoxy
+libxshmfence xtrans libinput libx11 xorg-xkbcomp xorg-xauth xorg-xdpyinfo
+```
 
 Build:
 
@@ -43,6 +51,40 @@ For just the server and the C tests, run `sh tools/build.sh --core-only`.
 Output: `x12-server` (the server), `Xx12` (the bridge for X11 applications), `c_roundtrip`, `c_gpu_contract`, `c_gbm_present` (test utilities).
 
 The bridge is built from the vendored xorg xserver in `third-party/` - this is deliberate, not duplication: that is how X11 applications get a real DIX with nothing substituted. you do not build it separately, but `sh tools/bridge_build.sh` stays around for rebuilding just the bridge.
+
+## Installing the login session
+
+The session installer adds X12 to the login screen. Build first, then install as root:
+
+```
+sh tools/build.sh
+sudo sh tools/install-session.sh           # install
+sudo sh tools/install-session.sh remove    # uninstall
+```
+
+It needs a full build (`x12-server` with KMS and libinput support, `Xx12`, `x12-rescue`, `x12-display-check`) and these programs: `python3 xauth xkbcomp xdpyinfo dbus-run-session loginctl xfce4-session xfwm4 xfce4-panel xfdesktop`. `DESTDIR` is honoured for packaging.
+
+Installed files:
+
+- `/usr/local/libexec/xanother-x12/` - server, bridge and launchers;
+- `/usr/share/wayland-sessions/` - `X12 (Xfce, GPU)` and `X12 (Xfce, Compatible)` (software cursor, CPU composition). The directory is where login managers look for sessions that bring their own display server; X12 is not Wayland;
+- `/usr/local/share/applications/` - window mode, run and restore launchers.
+
+The installer never stops or reconfigures the display manager.
+
+### Setup scripts
+
+One command that checks dependencies, builds, runs the tests and installs:
+
+```
+sh tools/setup-gdm.sh          # GDM, run as your regular user
+sh tools/setup-dm.sh           # SDDM, Plasma Login Manager, LightDM, greetd, ly
+sh tools/setup-dm.sh sddm      # name it if detection fails
+```
+
+greetd needs a greeter that lists `/usr/share/wayland-sessions` (tuigreet does by default). LXDM, XDM and SLiM are not supported. Without a display manager use `sh tools/x12start -kms` from a tty.
+
+The login session refuses to run as root: log in as a regular user. If it fails, run `/usr/local/libexec/xanother-x12/x12-session --last-log`.
 
 ## Source and tests
 
@@ -101,6 +143,35 @@ DISPLAY=:90 fvwm
 ```
 
 Bridge environment: `X12_BRIDGE_WIDTH` / `X12_BRIDGE_HEIGHT` (canvas size), `X12_BRIDGE_FULLSCREEN`, `X12_BRIDGE_GLAMOR` (GL acceleration), `X12_BRIDGE_GRANTS` (comma-separated process names the isolation lets see the window tree - `xwininfo`, `xrandr`, the desktop shell processes and so on; the window manager itself is found on its own through SubstructureRedirect and never needs a grant).
+
+## Running applications
+
+Because of window isolation an application launched with plain `DISPLAY=:90` sees only itself. Everyday apps go through the launcher, which hands out an app-specific authority file (an MIT cookie) - all processes that inherit it (browser, gpu and renderer processes of electron/chromium, flatpak sandboxes, children) count as one application and see each other's windows:
+
+```
+sh tools/x12-app firefox
+sh tools/x12-app --compat electron-app   # without gpu composition
+sh tools/x12-app --software some-app     # --disable-gpu for chromium-family
+sh tools/x12-app --flatpak org.mozilla.firefox
+```
+
+Flatpak note: always run with the X11 socket and with wayland disabled, otherwise the app picks the wayland backend and bypasses the bridge:
+
+```
+flatpak run --socket=x11 --nosocket=wayland --share=ipc --env=GDK_BACKEND=x11 <pkg>
+```
+
+chromium-family flags when something misbehaves: `--ozone-platform=x11`, and if that is not enough `--disable-gpu-compositing --disable-zero-copy --disable-gpu-rasterization`.
+
+screen sharing / streaming (obs): the capture tool needs to read the root window, which isolation denies. start it from inside the X12 session through the launcher - it picks up the capture authority (`capture.auth`) automatically:
+
+```
+sh tools/x12-app obs
+```
+
+an electron app that itself shares the screen (screenshot pickers, discord, zoom) gets a share authority with `--screen-share`.
+
+diagnostics: `sh tools/check-apps.sh` checks the environment; session logs live in `~/.local/state/x12/` - the `authority=<name>.auth` line in an application log means the app group was issued, `authority=Xauthority` means it was not; the kms/bridge log names processes denied the root event mask (`X12: root event mask denied for ...`).
 
 ## License
 
