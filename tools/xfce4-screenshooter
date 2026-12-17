@@ -1,0 +1,13 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+# XFCE shortcuts and menu entries run with different Xauthority files.
+# Use the session's screen capture profile only for the XFCE screenshot tool.
+if [ -x "$HOME/.local/libexec/x12/xfce4-screenshooter" ] && [ -S "${X12_BRIDGE_SOCKET:-}" ] && [ -n "${DISPLAY:-}" ]; then
+    session=${X12_BRIDGE_SOCKET%/*}
+    if [ "${XAUTHORITY%/*}" = "$session" ] && [ -r "$session/capture.auth" ]; then
+        export X12_SCREENSHOT_ORIGINAL_AUTH="$XAUTHORITY"
+        export XAUTHORITY="$session/capture.auth"
+        exec "$HOME/.local/libexec/x12/xfce4-screenshooter" "$@"
+    fi
+fi
+exec /usr/bin/xfce4-screenshooter "$@"

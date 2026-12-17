@@ -11,6 +11,7 @@ import shutil
 import subprocess as sp
 import sys
 import tempfile
+import time
 
 root = Path(__file__).resolve().parent
 
@@ -187,7 +188,25 @@ def main():
             if key in env:
                 record(f"{key}={env[key]}")
         proc = sp.Popen(cmd, env=env, stdout=log, stderr=sp.STDOUT)
+        started = time.monotonic()
         rc = proc.wait()
+        # an Electron app that dies right after start in the gpu mode
+        # gets one automatic retry in the compat mode: the plain launch
+        # command stays the same and the session still comes up
+        if (rc != 0 and opt.mode == "gpu" and not opt.flatpak and
+                opt.app in ELECTRON and time.monotonic() - started < 15.0):
+            record("X12: gpu mode failed fast, retrying with --compat flags")
+            extra2, args2 = profile(opt.app, "compat", bool(flatpak))
+            env.update(extra2)
+            if binary:
+                cmd = [binary, *args2]
+            else:
+                cmd = [flatpak, "run", *sockets,
+                       *[f"--env={k}={v}" for k, v in extra2.items()],
+                       package, *args2]
+            record("args=" + " ".join(args2))
+            proc = sp.Popen(cmd, env=env, stdout=log, stderr=sp.STDOUT)
+            rc = proc.wait()
         record(f"\nExit {rc}")
         return rc if rc >= 0 else 128-rc
 

@@ -202,33 +202,4 @@ Performance behaviour worth knowing:
 
 MIT. Copyright (c) lezginskiy [xanother-x12@proton.me](mailto:xanother-x12@proton.me).
 
-### Сравнение оконных GLES-клиентов (17 декабря 2026)
 
-`sh tools/bench-session.sh wayland|xwayland|x11|x12` (выберите один режим).
-Нужны glmark2-es2 и glmark2-es2-wayland. Один прогон glmark2 2023.01, окно
-800×600, FIFO, три сцены по 3 секунды, RTX 3070 Ti, NVIDIA 620.85.02:
-
-| Путь | build / texture / shading, FPS клиента |
-|---|---|
-| Wayland | 154 / 169 / 192 |
-| Xwayland в той же сессии | 201 / 200 / 200 |
-| X12 в окне 1024×768, NVIDIA → CPU readback → Xwayland | 61 / 61 / 61 |
-
-Это не число кадров, показанных монитором, и не задержка перетаскивания.
-Для прямого сравнения войдите отдельно в Xorg и X12 (KMS) на том же мониторе,
-с той же частотой и GPU, и повторите тесты несколько раз. Здесь эти два режима
-не измерялись. На машине с несколькими GPU убедитесь по логу, что Xx12 и
-x12-server используют одну карту: в первом пробном оконном запуске X12 выбрал
-AMD для композиции, NVIDIA для моста и не смог импортировать буфер.
-
-Проверка остатков окон: `build/c_compositor_damage` сравнивает кадр со свежей
-отрисовкой, включая переполнение списка повреждений при изменении геометрии.
-Отдельный тест моста читает результат сервера, а не пиксели клиента:
-
-```sh
-cc -O2 tests/c_bridge_move_pixels.c -o build/c_bridge_move_pixels -lX11
-t=$(mktemp -d)
-# Выберите свободный DISPLAY и при необходимости укажите X12_GPU_NODE своей карты.
-X12_BRIDGE_FULLSCREEN=1 X12_DESKTOP_COORDS=1 sh tools/x12start -gpu -d :96 \
-  -s 800x480 -sock "$t/s" -ppm "$t/frame.ppm" build/c_bridge_move_pixels "$t/frame.ppm"
-```

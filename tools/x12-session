@@ -404,16 +404,31 @@ def run_session(args, tmp, log, server_control=None, bridge_control=None):
     capture = tmp / "capture.auth"
     capture_cookie = secrets.token_hex(16)
     server_auth = tmp / "server.auth"
-    group_auth = {tmp / f"{app}.auth": secrets.token_hex(16) for app in APP_GROUPS}
+    menu_groups = []
+    # Session-local entries only. Never change host Flatpak overrides.
+    if (root / "x12-app").is_file():
+        menus = tmp / "share" / "applications"
+        menus.mkdir(parents=True)
+        data_home = Path(env.get("XDG_DATA_HOME") or Path.home() / ".local/share")
+        data_dirs = env.get("XDG_DATA_DIRS") or "/usr/local/share:/usr/share"
+        menu_groups = install_app_desktops(menus, data_home, data_dirs, tmp)
+        env["XDG_DATA_DIRS"] = f"{menus.parent}:{data_dirs}"
+    group_auth = {tmp / f"{app}.auth": secrets.token_hex(16) for app in (*APP_GROUPS, *menu_groups)}
     share_auth = {tmp / f"{app}-share.auth": secrets.token_hex(16) for app in ELECTRON}
     credentials = {auth: cookie, capture: capture_cookie, **group_auth, **share_auth}
-    for path in credentials:
-        path.touch(mode=0o600)
-
     def authorize(display):
+        # All entries share the local address, protocol and display number.
+        # Reuse one xauth record instead of spawning two processes per app.
+        auth.touch(mode=0o600)
+        auth.write_bytes(b"")
+        sp.run(["xauth", "-q", "-f", auth], input=f"add {display} . {cookie}\n",
+               text=True, check=True, timeout=3)
+        record = auth.read_bytes()
+        if not record.endswith(bytes.fromhex(cookie)):
+            raise RuntimeError("Unexpected Xauthority record")
         for path, key in credentials.items():
-            sp.run(["xauth", "-q", "-f", path], input=f"add {display} . {key}\n",
-                   text=True, check=True, timeout=3)
+            path.touch(mode=0o600)
+            path.write_bytes(record[:-16] + bytes.fromhex(key))
 
     # Xserver reads the cookies before returning its allocated display number.
     authorize(":0")
@@ -464,18 +479,15 @@ def run_session(args, tmp, log, server_control=None, bridge_control=None):
             bindir = tmp / "wm-bin"
             bindir.mkdir()
             wrapper = bindir / "xfwm4"
+            # X12 owns the final GPU/KMS composition, but xfwm must still
+            # composite ARGB decorations and client-side popup shadows.
+            # Disabling it turns rounded borders and translucent menus into
+            # opaque rectangles.  Keep DRI3 disabled only for xfwm itself;
+            # desktop applications retain their normal rendering path.
             wrapper.write_text("#!/bin/sh\nexport LIBGL_DRI3_DISABLE=1\nexec " + shlex.quote(wm) +
-                               ' "$@" --compositor=off --vblank=off\n')
+                               ' "$@" --compositor=on --vblank=xpresent\n')
             wrapper.chmod(0o700)
             env["PATH"] = str(bindir) + os.pathsep + env["PATH"]
-    # Session-local entries only. Never change host Flatpak overrides.
-    if (root / "x12-app").is_file():
-        menus = tmp / "share" / "applications"
-        menus.mkdir(parents=True)
-        data_home = Path(env.get("XDG_DATA_HOME") or Path.home() / ".local/share")
-        data_dirs = env.get("XDG_DATA_DIRS") or "/usr/local/share:/usr/share"
-        install_app_desktops(menus, data_home, data_dirs, tmp)
-        env["XDG_DATA_DIRS"] = f"{menus.parent}:{data_dirs}"
     desktop = spawn(["dbus-run-session", "--", *command], env=env,
                     stderr=log if args.gdm else None)
     if args.gdm:

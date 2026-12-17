@@ -221,7 +221,7 @@ def test_degrade():
         srv.terminate()
         out = srv.stderr.read().decode() if srv.stderr else ""
         srv.wait(10)
-    assert "cpu path" in out or "context on" in out, out
+    assert "cpu path" in out and "gpu canvas active" not in out, out
     print("  degrade: server survives a bad gpu node")
 
 

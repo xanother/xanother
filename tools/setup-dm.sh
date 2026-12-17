@@ -1,8 +1,7 @@
 #!/bin/sh
 # SPDX-License-Identifier: MIT
-# Build, check and install the login sessions for display managers other
-# than GDM. Never stops, enables or reconfigures the display manager.
-#   sh tools/setup-dm.sh [sddm|plasmalogin|lightdm|greetd|ly]
+# Build, check and install the login sessions for display managers including GDM. Never stops, enables or reconfigures the display manager.
+#   sh tools/setup-dm.sh [gdm|sddm|plasmalogin|lightdm|greetd|ly]
 set -eu
 cd "$(dirname "$0")/.."
 
@@ -24,8 +23,12 @@ if [ -z "$dm" ]; then
 fi
 case $dm in
     sddm|plasmalogin|lightdm|greetd|ly) ;;
-    gdm|gdm3) echo "For GDM run: sh tools/setup-gdm.sh" >&2; exit 1 ;;
-    "") echo "No display manager found. Name it: sh tools/setup-dm.sh sddm|plasmalogin|lightdm|greetd|ly" >&2
+    gdm|gdm3)
+        [ "$(id -u)" != 0 ] || { echo 'Run as a regular user; only installation uses sudo.' >&2; exit 1; }
+        systemctl is-active --quiet gdm.service || systemctl is-active --quiet gdm3.service || {
+            echo 'GDM is not active. No services changed.' >&2; exit 1;
+        } ;;
+    "") echo "No display manager found. Name it: sh tools/setup-dm.sh gdm|sddm|plasmalogin|lightdm|greetd|ly" >&2
         echo "Or skip the login manager and run from a tty: sh tools/x12start -kms" >&2
         exit 1 ;;
     *)  echo "$dm is not supported: it must start /usr/share/wayland-sessions entries." >&2

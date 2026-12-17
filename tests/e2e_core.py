@@ -33,7 +33,7 @@ def handshake(s):
     assert globals_seen == {
         "x12_compositor": (2, "none"),
         "x12_buffer_manager": (1, "none"),
-        "x12_seat": (2, "seat"),
+        "x12_seat": (3, "seat"),
         "x12_screencopy": (1, "screencopy"),
         "x12_output": (2, "output-info"),
     }, globals_seen
