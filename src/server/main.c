@@ -133,10 +133,21 @@ static int output_control_fd(void) {
 }
 
 static int handle_output_control(int fd, struct x12_conn *conns) {
-    struct x12_monitor_request request;
+    struct x12_monitor_request request = {0};
     ssize_t size = recv(fd, &request, sizeof request, MSG_TRUNC | MSG_DONTWAIT);
-    if (size <= 0) return 0;
-    struct x12_monitor_reply reply = {0};
+    if (size < 0 && (errno == EAGAIN || errno == EWOULDBLOCK ||
+                     errno == EINTR)) {
+        // a spurious wake or a busy server is not a death sentence, the
+        // channel stays and the next request retries
+        return 1;
+    }
+    if (size <= 0) {
+        // zero bytes is a peer hangup, anything else is a real error:
+        // both close the channel for good
+        if (size < 0) perror("x12-server: output control recv");
+        return 0;
+    }
+    struct x12_monitor_reply reply = {.serial = request.serial};
     if (size == (ssize_t)sizeof request && request.command == X12_MONITOR_LIST &&
         x12_backend->output_modes) {
         reply.count = x12_backend->output_modes(request.output, reply.modes, X12_MONITOR_MODES);
@@ -147,9 +158,25 @@ static int handle_output_control(int fd, struct x12_conn *conns) {
         if (reply.ok) {
             x12_comp_scanout_pump();
             sync_outputs(conns, X12_MAX_CLIENTS);
+        } else {
+            fprintf(stderr, "x12-server: monitor mode change refused on output %u\n",
+                    request.output);
         }
     }
-    return send(fd, &reply, sizeof reply, MSG_NOSIGNAL | MSG_DONTWAIT) == (ssize_t)sizeof reply;
+    ssize_t sent;
+    do {
+        sent = send(fd, &reply, sizeof reply, MSG_NOSIGNAL | MSG_DONTWAIT);
+    } while (sent < 0 && errno == EINTR);
+    if (sent == (ssize_t)sizeof reply) {
+        return 1;
+    }
+    if (sent < 0 && (errno == EAGAIN || errno == EWOULDBLOCK ||
+                     errno == EINTR)) {
+        // The client can time out and retry with a new serial.
+        return 1;
+    }
+    if (sent < 0) perror("x12-server: output control send");
+    return 0;
 }
 
 // the resume window, tests shrink it through the environment
@@ -434,6 +461,24 @@ int main(int argc, char **argv) {
 
         if (pfd[0].revents & POLLIN) {
             int fd = accept(srv, 0, 0);
+            if (fd >= 0 && addr.kind == X12_NET_UNIX) {
+                // a local socket inherits the socket file permissions
+                // only, any local user could otherwise connect and read
+                // the whole input and clipboard stream. the kernel peer
+                // credential is the truth, not the file mode
+                struct ucred cred;
+                socklen_t clen = sizeof cred;
+                uid_t uid = -1;
+                if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &cred, &clen) == 0) {
+                    uid = cred.uid;
+                }
+                if (uid != geteuid() && uid != 0) {
+                    fprintf(stderr, "x12-server: connection refused, uid %d is not the server owner\n",
+                            uid);
+                    close(fd);
+                    fd = -1;
+                }
+            }
             if (fd >= 0) {
                 size_t i;
                 for (i = 0; i < X12_MAX_CLIENTS; i++) {

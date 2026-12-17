@@ -138,15 +138,34 @@ static void probe_crtc_events(void) {
         fprintf(stderr,"kms: no CRTC event identifiers, multi-output uses readback\n");
 }
 static uint32_t pres_fb[2*X12_GPU_HEADS];
-static int pres_tested[2];
+static int pres_tested[2*X12_GPU_HEADS];
 static uint64_t pres_generation[2*X12_GPU_HEADS];
 static uint64_t failed_generation;
 static int pres_front = -1, pres_pending = -1;
+// split present: per head flip state, a monitor mid flip keeps scanning
+// its frame while the others follow their own refresh
+static int pres_head_pending[X12_GPU_HEADS]; // slot in flight, -1 idle
+static int pres_head_front[X12_GPU_HEADS];   // slot on screen, -1 none
+static struct pres_head_tag {
+    uint32_t magic;
+    int slot, head;
+    uintptr_t cookie;
+} pres_head_tag[X12_GPU_HEADS];
+static uintptr_t pres_cookie;
+// the gpu present watchdog: a flip the kernel never reports wedges the
+// whole gbm path (the slots never reopen, every later present returns
+// "busy" and the compositor keeps painting a canvas nobody shows).
+// past the grace window the backend retires the gbm path for the
+// session and the compositor walks down to the gl readback, which
+// always ends in a dumb-buffer flip the screen takes
+static int pres_disabled;
+static int64_t pres_stuck_since_ns;
 static int flip_logged, flip_slow;
 static uint64_t waiting_since;
 static int repaint_after_resume;
 static void flip_landed(const char *path) {
     waiting_since = 0;
+    pres_stuck_since_ns = 0;
     if (!flip_logged || flip_slow)
         fprintf(stderr, "kms: %s flip confirmed (%s)\n",
                 flip_slow ? "delayed" : "first", path);
@@ -505,6 +524,47 @@ failed:
 static void vrr_restore(struct output *o);
 static void vrr_start(struct output *o);
 
+// the compositor hook the readback fallback needs once the gbm path
+// retires: the canvas the screen stopped mirroring must repaint whole
+void x12_comp_full_damage(void);
+
+// every round checks whether a gbm flip the kernel never confirmed
+// wedged the present slots; past the grace window the gbm path retires
+// for the session and the compositor walks down to the gl readback,
+// which always ends in a dumb-buffer flip the screen takes
+static void pres_watchdog(void) {
+    if (pres_disabled || seat_paused || ppm_path[0] || !atomic_ok) {
+        return;
+    }
+    int stuck = pres_pending >= 0;
+    for (int h = 0; h < X12_GPU_HEADS && !stuck; h++) {
+        stuck = pres_head_pending[h] >= 0;
+    }
+    if (!stuck) {
+        pres_stuck_since_ns = 0;
+        return;
+    }
+    int64_t now = (int64_t)now_ns();
+    if (!pres_stuck_since_ns) {
+        pres_stuck_since_ns = now;
+        return;
+    }
+    if (now - pres_stuck_since_ns < 10000000000ll) {
+        return;
+    }
+    pres_disabled = 1;
+    pres_stuck_since_ns = 0;
+    // the wedged slots are gone with the verdict, the readback present
+    // owns the screen from here on
+    pres_pending = -1;
+    for (int h = 0; h < X12_GPU_HEADS; h++) {
+        pres_head_pending[h] = -1;
+    }
+    fprintf(stderr, "kms: gbm flip never landed in 10 s, "
+                    "the session falls back to the readback present\n");
+    x12_comp_full_damage();
+}
+
 static void so_free(struct so_fb *b) {
     if (b->fb_id) {
         drmModeRmFB(card_fd, b->fb_id);
@@ -658,7 +718,11 @@ static void out_take_down(struct output *o) {
     }
     o->front = 0;
     o->pending = -1;
-    pres_tested[0] = pres_tested[1] = 0;
+    for (int s = 0; s < 2*X12_GPU_HEADS; s++) pres_tested[s] = 0;
+    if (oi >= 0 && oi < X12_GPU_HEADS) {
+        pres_head_pending[oi] = pres_head_front[oi] = -1;
+        pres_head_tag[oi].slot = -1;
+    }
     o->live = 0;
     fprintf(stderr, "kms backend: output %d (%s) down\n", oi, o->name);
     push_out_event(X12_OUTPUT_REMOVED, oi);
@@ -720,6 +784,10 @@ static void kms_seat_pause(void *ud) {
     pres_pending = pres_front = -1;
     pres_evq_n = 0;
     pres_tag.mask = 0;
+    for (int h = 0; h < X12_GPU_HEADS; h++) {
+        pres_head_pending[h] = pres_head_front[h] = -1;
+        pres_head_tag[h].slot = -1;
+    }
     for (int i = 0; i < 2*X12_GPU_HEADS; ++i) {
         if (pres_fb[i]) {
             drmModeRmFB(card_fd, pres_fb[i]);
@@ -787,6 +855,10 @@ static void kms_seat_resume(void *ud, int fd) {
     (void)ud;
     card_fd = fd;
     failed_generation = 0;
+    // a fresh drm master deserves a fresh gbm attempt, the watchdog
+    // verdict belonged to the old master
+    pres_disabled = 0;
+    pres_stuck_since_ns = 0;
     drmSetClientCap(card_fd, DRM_CLIENT_CAP_UNIVERSAL_PLANES, 1);
     atomic_ok = drmSetClientCap(card_fd, DRM_CLIENT_CAP_ATOMIC, 1) == 0;
     probe_crtc_events();
@@ -913,7 +985,7 @@ static int kms_modifier_supported(uint32_t format, uint64_t modifier) {
 // dropped right after the wrap so only the fb keeps the buffer alive
 static int pres_import(const struct x12_gpu_frame *frame, int head) {
     const struct x12_gpu_frame *f=frame->heads ? &frame->heads[head] : frame;
-    int slot=frame->slot + (frame->heads ? 2*head : 0);
+    int slot=frame->heads ? 2*head + f->slot : frame->slot;
     if (pres_fb[slot] && pres_generation[slot] == frame->generation) {
         return 1;
     }
@@ -945,7 +1017,7 @@ static int pres_import(const struct x12_gpu_frame *frame, int head) {
     if (rc != 0) {
         return 0;
     }
-    pres_tested[frame->slot] = 0;
+    pres_tested[slot] = 0;
     pres_fb[slot] = fb;
     pres_generation[slot] = frame->generation;
     return 1;
@@ -974,7 +1046,8 @@ static int out_busy(const struct output *o);
 static void out_wait(struct output *o);
 
 static int kms_gpu_slot_ready(int slot, uint64_t generation) {
-    if (failed_generation == generation || seat_paused || !atomic_ok || ppm_path[0]) {
+    if (pres_disabled || failed_generation == generation || seat_paused ||
+        !atomic_ok || ppm_path[0]) {
         return 0;
     }
     pres_wait();
@@ -1004,13 +1077,153 @@ static int kms_gpu_slot_ready(int slot, uint64_t generation) {
     return 1;
 }
 
+// split present: one commit per head, every monitor flips at its own
+// vblank. a head mid flip is skipped, its next frame rides the pass
+// after its flip lands. each head owns a buffer pair, so the slots the
+// compositor folds into are never the buffer a head still scans
+static int present_heads(const struct x12_gpu_frame *frame) {
+    if (failed_generation == frame->generation) {
+        return 0;
+    }
+    int armed = 0;
+    for (int h = 0; h < X12_GPU_HEADS; h++) {
+        const struct x12_gpu_frame *t = &frame->heads[h];
+        if (!t->width || t->slot < 0 || t->slot > 1) {
+            continue;
+        }
+        if (pres_head_pending[h] >= 0) {
+            continue;
+        }
+        if (h >= n_out_slots) {
+            continue;
+        }
+        struct output *o = &outs[h];
+        if (!output_active(o) || !o->plane_id || !o->crtc_id || !pl_props.fb_id ||
+            t->dmabuf_fd < 0 ||
+            t->origin_x != o->x || t->origin_y != o->y ||
+            t->width != o->mode.hdisplay || t->height != o->mode.vdisplay) {
+            continue;
+        }
+        if (!pres_import(frame, h)) {
+            fprintf(stderr, "kms: GBM import failed on %s, using readback\n", o->name);
+            failed_generation = frame->generation;
+            return armed;
+        }
+        drmModeAtomicReqPtr rq = drmModeAtomicAlloc();
+        if (!rq) {
+            return armed;
+        }
+        if (frame->fence_fd >= 0 && (!o->in_fence ||
+            drmModeAtomicAddProperty(rq, o->plane_id, o->in_fence, frame->fence_fd) < 0)) {
+            drmModeAtomicFree(rq);
+            return armed;
+        }
+        uint32_t ids[] = {pl_props.fb_id, pl_props.src_x, pl_props.src_y,
+                          pl_props.src_w, pl_props.src_h, pl_props.crtc_id};
+        uint32_t fb_id = pres_fb[2*h + t->slot];
+        if (!pres_tested[2*h + t->slot])
+            fprintf(stderr, "kms: %s fb=%u plane=%u source=%d,%d size=%ux%u\n",
+                    o->name, fb_id, o->plane_id, 0, 0,
+                    o->mode.hdisplay, o->mode.vdisplay);
+        uint64_t values[] = {fb_id, 0, 0,
+                             (uint64_t)o->mode.hdisplay << 16,
+                             (uint64_t)o->mode.vdisplay << 16, o->crtc_id};
+        int built = 1;
+        for (size_t k = 0; k < sizeof ids / sizeof ids[0]; ++k) {
+            if (!ids[k] || drmModeAtomicAddProperty(rq, o->plane_id,
+                                                    ids[k], values[k]) < 0) {
+                built = 0;
+                break;
+            }
+        }
+        if (!built) {
+            drmModeAtomicFree(rq);
+            return armed;
+        }
+        if (!pres_tested[2*h + t->slot]) {
+            if (drmModeAtomicCommit(card_fd, rq, DRM_MODE_ATOMIC_TEST_ONLY, NULL)) {
+                int error = errno;
+                drmModeAtomicFree(rq);
+                if (error != EBUSY && error != EINTR) {
+                    failed_generation = frame->generation;
+                    fprintf(stderr, "kms: GBM TEST_ONLY failed on %s (%s), using readback\n",
+                            o->name, strerror(error));
+                }
+                return armed;
+            }
+            pres_tested[2*h + t->slot] = 1;
+        }
+        pres_head_tag[h].magic = FLIP_MAGIC_PRES;
+        pres_head_tag[h].slot = t->slot;
+        pres_head_tag[h].head = h;
+        // Odd cookies distinguish GBM commits from aligned legacy
+        // pointers, the value itself names the head and the slot.
+        pres_head_tag[h].cookie = (pres_cookie += 2u) | 1u;
+        int rc = drmModeAtomicCommit(card_fd, rq,
+                                     DRM_MODE_PAGE_FLIP_EVENT |
+                                         DRM_MODE_ATOMIC_NONBLOCK,
+                                     (void *)pres_head_tag[h].cookie);
+        int commit_error = errno;
+        drmModeAtomicFree(rq);
+        if (rc != 0) {
+            errno = commit_error;
+            if (errno != EBUSY && errno != EINTR) {
+                fprintf(stderr, "kms backend: atomic commit rejected on %s (%s), using readback\n",
+                        o->name, strerror(errno));
+                failed_generation = frame->generation;
+                return armed;
+            }
+            continue;
+        }
+        pres_head_pending[h] = t->slot;
+        if (frame->presented_heads) *frame->presented_heads |= 1u << h;
+        armed++;
+    }
+    if (armed) {
+        static int logged_fence;
+        if (!logged_fence && frame->fence_fd >= 0) {
+            fprintf(stderr, "kms backend: native fence -> IN_FENCE_FD\n");
+            logged_fence = 1;
+        }
+    }
+    return armed;
+}
+
+// split present: the slot head may fold into right now, 0 while the
+// head still scans or flips. called per head before the fold
+static int kms_gpu_head_ready(int head, int *slot) {
+    if (head < 0 || head >= X12_GPU_HEADS || head >= n_out_slots ||
+        seat_paused || pres_disabled || !atomic_ok || ppm_path[0]) {
+        return 0;
+    }
+    struct output *o = &outs[head];
+    if (!output_active(o) || !o->plane_id || !pl_props.fb_id) {
+        return 0;
+    }
+    // the main loop drains flip events every round, a landing that
+    // arrived after the last pump clears on the next pass
+    if (pres_head_pending[head] >= 0) {
+        return 0;
+    }
+    if (slot) {
+        *slot = pres_head_front[head] < 0 ? 0 : 1 - pres_head_front[head];
+    }
+    return 1;
+}
+
 // Move all live heads together. Otherwise an unchanged head could still
 // scan out the BO being reused by the next frame.
 static int kms_present_gpu(const struct x12_gpu_frame *frame,
                            const struct x12_rect *rects, int n_rects) {
     (void)rects;
     (void)n_rects;
-    if (seat_paused || !atomic_ok || !frame || frame->slot < 0 || frame->slot > 1) {
+    if (seat_paused || pres_disabled || !atomic_ok || !frame) {
+        return 0;
+    }
+    if (frame->heads) {
+        return present_heads(frame);
+    }
+    if (frame->slot < 0 || frame->slot > 1) {
         return 0;
     }
     if (pres_pending >= 0) {
@@ -1240,7 +1453,7 @@ static int output_bring_up(drmModeRes *res, uint32_t conn_id) {
     if (n_used_crtcs < (int)(sizeof used_crtcs / sizeof used_crtcs[0])) {
         used_crtcs[n_used_crtcs++] = crtc_id;
     }
-    pres_tested[0] = pres_tested[1] = 0;
+    for (int s = 0; s < 2*X12_GPU_HEADS; s++) pres_tested[s] = 0;
     o->live = 1;
     fprintf(stderr, "kms backend: live %s %ux%u at %d mHz x=%d\n",
             o->name, w, h, (int)mode_millihz(&o->mode), x);
@@ -1276,6 +1489,36 @@ static void handle_flip(unsigned int crtc, int fd, unsigned int seq, unsigned in
     }
     struct so_fb *probe = user;
     if ((uintptr_t)user & 1u) {
+        // split commits carry their own tag per head, the cookie value
+        // names the head and the slot that just landed
+        for (int h = 0; h < X12_GPU_HEADS; h++) {
+            struct pres_head_tag *ht = &pres_head_tag[h];
+            if ((uintptr_t)user != ht->cookie || ht->slot < 0 ||
+                pres_head_pending[h] != ht->slot) {
+                continue;
+            }
+            if (crtc && h < X12_OUT_MAX && outs[h].crtc_id &&
+                outs[h].crtc_id != crtc) {
+                continue;
+            }
+            int head = ht->head;
+            int slot = ht->slot;
+            pres_head_pending[h] = -1;
+            pres_head_front[h] = slot;
+            ht->slot = -1;
+            if (head >= 0 && head < X12_OUT_MAX) {
+                if (pres_evq_n < (int)(sizeof pres_evq / sizeof pres_evq[0]))
+                    pres_evq[pres_evq_n++] = (struct x12_present_event){
+                        .slot=slot, .out=head, .ts=ts};
+                if (outs[head].live && so_front[head]) {
+                    push_event(X12_SCANOUT_REPLACED, so_front[head]->cookie, ts, head);
+                    so_free(so_front[head]);
+                    so_front[head] = NULL;
+                }
+            }
+            flip_landed("GBM, head");
+            return;
+        }
         struct pres_tag *pt = &pres_tag;
         if ((uintptr_t)user != pt->cookie || pres_pending < 0 || !pt->mask) return;
         // libdrm v2 callbacks lack a CRTC id. Only unambiguous single
@@ -1378,8 +1621,18 @@ static int out_busy(const struct output *o) {
 // Keep polling input, logind and the DRM fd while waiting.
 static int kms_frame_wait_ms(void) {
     int busy = pres_pending >= 0;
-    for (int i = 0; i < n_out_slots && !busy; i++)
-        busy = output_active(&outs[i]) && out_busy(&outs[i]);
+    // split present: the composition only stalls when every head is mid
+    // flip, a single slow monitor must not pace the others
+    if (!busy && !seat_paused) {
+        int active = 0, pending = 0, dumb_busy = 0;
+        for (int i = 0; i < n_out_slots; i++) {
+            if (!output_active(&outs[i])) continue;
+            active++;
+            if (i < X12_GPU_HEADS && pres_head_pending[i] >= 0) pending++;
+            if (out_busy(&outs[i])) dumb_busy++;
+        }
+        busy = (active && pending == active) || (active && dumb_busy == active);
+    }
     if (seat_paused || !busy) {
         waiting_since = 0;
         return 0;
@@ -1410,6 +1663,11 @@ static void out_wait(struct output *o) {
 
 static int kms_init(int argc, char **argv) {
     const char *node = NULL;
+    // zero would read as "slot 0 in flight", the idle mark is -1
+    for (int h = 0; h < X12_GPU_HEADS; h++) {
+        pres_head_pending[h] = pres_head_front[h] = -1;
+        pres_head_tag[h].slot = -1;
+    }
     memset(&fps, 0, sizeof fps);
     fps.enabled = 1;
     for (int i = 1; i < argc; i++) {
@@ -1633,6 +1891,10 @@ static void kms_destroy(void) {
         }
     }
     pres_front = pres_pending = -1;
+    for (int h = 0; h < X12_GPU_HEADS; h++) {
+        pres_head_pending[h] = pres_head_front[h] = -1;
+        pres_head_tag[h].slot = -1;
+    }
     x12_seat_close(seat);
     seat = NULL;
     card_fd = -1;
@@ -2156,6 +2418,10 @@ static void kms_pump(void) {
     // cable moves arrive on the udev monitor next to them
     drain_flip_events();
     drain_udev();
+    // a flip the kernel never confirmed wedges the gbm slots, the
+    // watchdog retires the path before the session paints into a
+    // canvas nobody shows
+    pres_watchdog();
 }
 
 static int kms_repaint(void) {
@@ -2290,6 +2556,7 @@ const struct x12_backend_ops x12_backend_kms = {
     .render_node = kms_render_node,
     .frame_wait_ms = kms_frame_wait_ms,
     .gpu_slot_ready = kms_gpu_slot_ready,
+    .gpu_head_ready = kms_gpu_head_ready,
     .modifier_supported = kms_modifier_supported,
     .can_fence = kms_can_fence,
     .cursor = kms_cursor,

@@ -8,6 +8,7 @@
 # server framebuffer once the window maps
 
 import subprocess
+import os
 import sys
 import time
 from pathlib import Path
@@ -60,7 +61,9 @@ def main():
         bridge = subprocess.Popen(
             [str(BRIDGE), f":{display}", "-ac", "-noreset"],
             stdout=f, stderr=f,
-            env={"PATH": "/usr/bin:/bin",
+            env={"LD_LIBRARY_PATH": os.environ.get("LD_LIBRARY_PATH", ""),
+                 "X12_BRIDGE_GLAMOR": os.environ.get("X12_BRIDGE_GLAMOR", "0"),
+                 "PATH": "/usr/bin:/bin",
                  "X12_BRIDGE_SOCKET": str(SOCK),
                  "X12_BRIDGE_WIDTH": str(W),
                  "X12_BRIDGE_HEIGHT": str(H)})

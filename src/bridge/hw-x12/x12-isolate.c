@@ -78,17 +78,16 @@ extern int ProcSendEvent(ClientPtr client);
 
 #include "x12-isolate.h"
 
-// per client isolation state, keyed by the client index. pids are
-// resolved lazily on the first lookup so the table needs no connect
-// hook, dead entries die with the client slot
+// DIX zeroes this storage for each connection, even on slot reuse.
 struct iso_client {
     pid_t pid;              // peer pid of the unix socket, 0 = unknown
     int resolved;
+    int group_checked, grouped;
     int grant_env;          // the process name is in X12_BRIDGE_GRANTS
     int grant_mgr;          // holds SubstructureRedirect on the root
 };
 
-static struct iso_client iso_clients[MAXCLIENTS];
+static DevPrivateKeyRec iso_key;
 
 // pid to ppid pairs so the process tree walk stays cheap
 struct iso_pp {
@@ -105,7 +104,7 @@ static int desktop_coords;
 // Application cookies group sibling X11 connections. Capture-enabled
 // launches get their own group, distinct from an ordinary app launch.
 #define X12_COOKIE_BYTES 16
-#define X12_APP_GROUPS 8
+#define X12_APP_GROUPS 1024
 static unsigned char app_keys[X12_APP_GROUPS][X12_COOKIE_BYTES];
 static unsigned char share_keys[X12_APP_GROUPS][X12_COOKIE_BYTES];
 static unsigned char obs_key[1][X12_COOKIE_BYTES];
@@ -137,6 +136,8 @@ has_cookie(const void *cookie, const unsigned char keys[][X12_COOKIE_BYTES],
     return 0;
 }
 
+static struct iso_client *iso_client(ClientPtr client);
+
 static int
 same_app(ClientPtr a, ClientPtr b)
 {
@@ -144,9 +145,14 @@ same_app(ClientPtr a, ClientPtr b)
         AuthorizationIDOfClient(a) != AuthorizationIDOfClient(b))
         return 0;
 
-    const void *cookie = client_cookie(a);
-    return has_cookie(cookie, app_keys, app_count) ||
-           has_cookie(cookie, share_keys, share_count);
+    struct iso_client *ic = iso_client(a);
+    if (!ic->group_checked) {
+        const void *cookie = client_cookie(a);
+        ic->grouped = has_cookie(cookie, app_keys, app_count) ||
+                      has_cookie(cookie, share_keys, share_count);
+        ic->group_checked = 1;
+    }
+    return ic->grouped;
 }
 
 static int
@@ -325,23 +331,11 @@ iso_is_descendant(pid_t pid, pid_t ancestor)
 static struct iso_client *
 iso_client(ClientPtr client)
 {
-    int idx = client->index;
-    struct iso_client *ic;
-
-    if (idx < 0 || idx >= MAXCLIENTS) {
-        return NULL;
-    }
-    ic = &iso_clients[idx];
-    {
-        // the client table recycles slots: a fresh connection must
-        // never inherit the grant of the dead one it replaced
-        pid_t pid = iso_peer_pid(client);
-        if (!ic->resolved || ic->pid != pid) {
-            ic->resolved = 1;
-            ic->pid = pid;
-            ic->grant_env = iso_granted(pid);
-            ic->grant_mgr = 0;
-        }
+    struct iso_client *ic = dixLookupPrivate(&client->devPrivates, &iso_key);
+    if (!ic->resolved) {
+        ic->pid = iso_peer_pid(client);
+        ic->grant_env = iso_granted(ic->pid);
+        ic->resolved = 1;
     }
     return ic;
 }
@@ -380,9 +374,6 @@ iso_window_visible(ClientPtr client, WindowPtr w)
     if (w->parent == NULL) {
         return 1;               // the root, special cased per request
     }
-    if (iso_view_all(client)) {
-        return 1;
-    }
     int owner = CLIENT_ID(w->drawable.id);
     if (owner == 0) {
         return 1;               // server minted windows
@@ -390,6 +381,7 @@ iso_window_visible(ClientPtr client, WindowPtr w)
     if (owner == client->index) {
         return 1;
     }
+    if (iso_view_all(client)) return 1;
     if (owner>0 && owner<MAXCLIENTS && same_app(client,clients[owner])) return 1;
     pid_t owner_pid = iso_pid_of_index(owner);
     if (owner_pid == 0 || client->index < 0) {
@@ -513,6 +505,8 @@ struct conversion {
     TimeStamp change;
 };
 
+static Atom dnd_atom(const char *name);
+
 static int
 iso_convert(ClientPtr client)
 {
@@ -523,7 +517,8 @@ iso_convert(ClientPtr client)
     int rc = orig_convert(client);
     if (rc != Success || CLIENT_ID(stuff->requestor) != client->index ||
         (stuff->selection != XA_PRIMARY &&
-         stuff->selection != MakeAtom("CLIPBOARD",9,FALSE)) ||
+         stuff->selection != MakeAtom("CLIPBOARD",9,FALSE) &&
+         stuff->selection != dnd_atom("XdndSelection")) ||
         dixLookupWindow(&w,stuff->requestor,client,DixSetAttrAccess) != Success ||
         dixLookupSelection(&sel,stuff->selection,client,DixReadAccess) != Success ||
         !sel->window) return rc;
@@ -588,6 +583,157 @@ conversion_reply(ClientPtr client, WindowPtr w)
     return NULL;
 }
 
+// Drag and drop (XDND). Peers are cloaked from each other, so a drag gets a
+// short lived window into the tree. A drag source is the XdndSelection owner
+// that holds the pointer grab while a button is physically down. The target it
+// sends XdndEnter to becomes its peer until XdndFinished or the timeout.
+#define DND_GRACE_MS 30000
+
+static struct {
+    int source, target;         // client indexes, 0 = no session
+    pid_t source_pid, target_pid;
+    Window source_window, target_window;
+    CARD32 expires;
+} dnd;
+
+static Atom
+dnd_atom(const char *name)
+{
+    return MakeAtom(name, strlen(name), TRUE);
+}
+
+static int
+dnd_dragging(ClientPtr client)
+{
+    Selection *sel;
+    DeviceIntPtr mouse = PickPointer(client);
+    GrabPtr grab = mouse ? mouse->deviceGrab.grab : NULL;
+
+    if (!desktop_coords || !grab || CLIENT_ID(grab->resource) != client->index ||
+        !mouse->button || !mouse->button->buttonsDown) {
+        return 0;
+    }
+    return dixLookupSelection(&sel, dnd_atom("XdndSelection"), serverClient,
+                              DixReadAccess) == Success &&
+        sel->client == client;
+}
+
+static int
+dnd_session(void)
+{
+    return dnd.source && (INT32)(dnd.expires - GetTimeInMillis()) > 0 &&
+        iso_pid_of_index(dnd.source) == dnd.source_pid &&
+        iso_pid_of_index(dnd.target) == dnd.target_pid;
+}
+
+// requests that only read where a window is, never what it shows
+static int
+dnd_geometry_request(ClientPtr client, Mask access)
+{
+    ExtensionEntry *shape = CheckExtension("SHAPE");
+
+    switch (client->majorOp) {
+    case X_QueryTree:
+    case X_GetGeometry:
+    case X_GetWindowAttributes:
+    case X_TranslateCoords:
+    case X_QueryPointer:
+        return 1;
+    case X_ChangeWindowAttributes: {
+        xChangeWindowAttributesReq *q = client->requestBuffer;
+        return client->req_len == sizeof(*q) / 4 + 1 &&
+            q->valueMask == CWEventMask &&
+            !(*(CARD32 *)(q + 1) & ~(StructureNotifyMask | PropertyChangeMask));
+    }
+    default:
+        // SHAPE rectangle queries of the toolkit window cache
+        return shape && client->majorOp == shape->base && access == DixGetAttrAccess;
+    }
+}
+
+static int
+dnd_property_request(ClientPtr client, const char *const *names)
+{
+    xGetPropertyReq *q = client->requestBuffer;
+
+    if (client->majorOp != X_GetProperty ||
+        client->req_len != sizeof(*q) / 4 || q->delete) {
+        return 0;
+    }
+    for (; *names; names++) {
+        if (q->property == dnd_atom(*names)) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int
+dnd_message(ClientPtr client, const char *const *names)
+{
+    xSendEventReq *q = client->requestBuffer;
+
+    if (client->majorOp != X_SendEvent || client->req_len != sizeof(*q) / 4 ||
+        q->event.u.u.type != ClientMessage || q->event.u.u.detail != 32 ||
+        q->propagate || q->eventMask) {
+        return 0;
+    }
+    for (; *names; names++) {
+        if (q->event.u.clientMessage.u.l.type == dnd_atom(*names)) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int
+dnd_allows(ClientPtr client, WindowPtr w, Mask access)
+{
+    static const char *const find[] = {"WM_STATE", "XdndAware", "XdndProxy", NULL};
+    static const char *const read[] = {"XdndTypeList", "XdndActionList",
+        "XdndActionDescription", "WM_STATE", NULL};
+    static const char *const out[] = {"XdndEnter", "XdndPosition", "XdndLeave",
+        "XdndDrop", NULL};
+    static const char *const back[] = {"XdndStatus", "XdndFinished", NULL};
+    static const char *const enter[] = {"XdndEnter", NULL};
+    static const char *const finished[] = {"XdndFinished", NULL};
+    int owner = CLIENT_ID(w->drawable.id);
+    int dragging = dnd_dragging(client);
+
+    if (dragging) {
+        if (dnd_geometry_request(client, access) ||
+            dnd_property_request(client, find)) {
+            return 1;
+        }
+        if (dnd_message(client, enter) && owner > 0 && owner < MAXCLIENTS) {
+            xSendEventReq *q = client->requestBuffer;
+            dnd.source = client->index;
+            dnd.source_pid = iso_pid_of_index(client->index);
+            dnd.source_window = q->event.u.clientMessage.u.l.longs0;
+            dnd.target = owner;
+            dnd.target_pid = iso_pid_of_index(owner);
+            dnd.target_window = w->drawable.id;
+            dnd.expires = GetTimeInMillis() + DND_GRACE_MS;
+        }
+    }
+    if (!dnd_session()) {
+        return 0;
+    }
+    if (client->index == dnd.source && w->drawable.id == dnd.target_window) {
+        return dnd_message(client, out);
+    }
+    if (client->index == dnd.target && w->drawable.id == dnd.source_window &&
+        owner == dnd.source) {
+        if (dnd_message(client, finished)) {
+            dnd.source = 0;
+            return 1;
+        }
+        return dnd_message(client, back) || dnd_property_request(client, read) ||
+            dnd_geometry_request(client, access);
+    }
+    return 0;
+}
+
 // the lookup cloak: every window lookup of dix funnels through this
 // hook with the access mode the request asked for
 static void
@@ -608,6 +754,7 @@ iso_resource(CallbackListPtr *pcbl, void *priv, void *data)
     w = (WindowPtr)rec->res;
 
     if (client->majorOp == X_SendEvent && iso_send_channel(client, w)) {
+        if (desktop_coords && w->parent) dnd_allows(client, w, rec->access_mode);
         return;
     }
 
@@ -643,7 +790,8 @@ iso_resource(CallbackListPtr *pcbl, void *priv, void *data)
              q->property == MakeAtom("_NET_WM_NAME", 12, FALSE))) return;
     }
     if ((client->majorOp == X_GetGeometry && rec->access_mode == DixGetAttrAccess) ||
-        (client->majorOp == X_QueryTree && rec->access_mode == DixListAccess)) {
+        (client->majorOp == X_QueryTree && rec->access_mode == DixListAccess) ||
+        (client->majorOp == X_TranslateCoords && rec->access_mode == DixGetAttrAccess)) {
         if (desktop_frame(client, w))
             return;
     }
@@ -667,7 +815,8 @@ iso_resource(CallbackListPtr *pcbl, void *priv, void *data)
         if (ic && owner > 1 && iso_is_descendant(ic->pid, owner)) return;
     }
     if (desktop_coords && orig_convert && conversion_reply(client,w)) return;
-    if (!iso_window_visible(client, w)) {
+    if (!iso_window_visible(client, w) &&
+        !(desktop_coords && dnd_allows(client, w, rec->access_mode))) {
         // BadValue maps to the type error value, BadWindow for windows
         rec->status = BadValue;
     }
@@ -693,7 +842,7 @@ iso_query_tree(ClientPtr client)
 
     pHead = RealChildHead(pWin);
     for (pChild = pWin->lastChild; pChild != pHead; pChild = pChild->prevSib) {
-        if (iso_window_visible(client, pChild)) {
+        if (iso_window_visible(client, pChild) || dnd_dragging(client)) {
             n++;
         }
     }
@@ -705,7 +854,7 @@ iso_query_tree(ClientPtr client)
         }
         for (pChild = pWin->lastChild; pChild != pHead;
              pChild = pChild->prevSib) {
-            if (iso_window_visible(client, pChild)) {
+            if (iso_window_visible(client, pChild) || dnd_dragging(client)) {
                 ids[i++] = pChild->drawable.id;
             }
         }
@@ -782,7 +931,7 @@ iso_query_pointer(ClientPtr client)
     };
 
     if ((ic && (ic->grant_env || ic->grant_mgr)) ||
-        (!pWin->parent && capture_client(client))) {
+        (!pWin->parent && capture_client(client)) || dnd_dragging(client)) {
         show = 1;               // the manager answer is the true one
     }
     else if (desktop_coords && pSprite->hot.pScreen == pWin->drawable.pScreen &&
@@ -830,7 +979,7 @@ iso_query_pointer(ClientPtr client)
     if (show) {
         rep.sameScreen = xTrue;
         rep.mask = event_get_corestate(mouse, keyboard);
-        if (ic && (ic->grant_env || ic->grant_mgr)) {
+        if ((ic && (ic->grant_env || ic->grant_mgr)) || dnd_dragging(client)) {
             rep.winX = pSprite->hot.x - pWin->drawable.x;
             rep.winY = pSprite->hot.y - pWin->drawable.y;
             rep.rootX = pSprite->hot.x;
@@ -929,7 +1078,7 @@ iso_translate_coords(ClientPtr client)
                                         x - pWin->drawable.x,
                                         y - pWin->drawable.y, &box))
                 ) {
-                if (iso_window_visible(client, pWin)) {
+                if (iso_window_visible(client, pWin) || dnd_dragging(client)) {
                     rep.child = pWin->drawable.id;
                 }
                 pWin = (WindowPtr)NULL;
@@ -1197,7 +1346,8 @@ x12_isolate_init(void)
     obs_count = load_cookies("X12_CAPTURE_COOKIE", obs_key, 1);
     app_count = load_cookies("X12_APP_COOKIES", app_keys, X12_APP_GROUPS);
     share_count = load_cookies("X12_SHARE_COOKIES", share_keys, X12_APP_GROUPS);
-    memset(iso_clients, 0, sizeof(iso_clients));
+    if (!dixRegisterPrivateKey(&iso_key, PRIVATE_CLIENT, sizeof(struct iso_client)))
+        FatalError("X12: cannot allocate client isolation state");
     memset(iso_pp, 0, sizeof(iso_pp));
 
     orig_convert=NULL;

@@ -7,6 +7,7 @@
 # out of the software fallback
 
 import subprocess
+import os
 import sys
 import time
 from pathlib import Path
@@ -32,8 +33,10 @@ def free_display():
 def main():
     PPM.unlink(missing_ok=True)
     OUT.unlink(missing_ok=True)
+    node = os.getenv("X12_GPU_NODE")
+    gpu = ("--gpu-node", node) if node else ()
     proc = cc.spawn_server(ROOT / "build" / "x12-server", SOCK,
-                           extra_args=("--ppm", str(PPM),
+                           extra_args=(*gpu, "--no-libinput", "--ppm", str(PPM),
                                        "--width", "800", "--height", "480"))
     time.sleep(0.3)
     display = free_display()
@@ -44,7 +47,9 @@ def main():
         bridge = subprocess.Popen(
             [str(BRIDGE), f":{display}", "-ac", "-noreset"],
             stdout=f, stderr=f,
-            env={"PATH": "/usr/bin:/bin", "X12_BRIDGE_SOCKET": str(SOCK)})
+            env={"LD_LIBRARY_PATH": os.environ.get("LD_LIBRARY_PATH", ""),
+                 "PATH": "/usr/bin:/bin", "X12_BRIDGE_SOCKET": str(SOCK),
+                 **({"X12_BRIDGE_RENDER_NODE": node} if node else {})})
         deadline = time.monotonic() + 20
         while time.monotonic() < deadline:
             if b"screen ready" in OUT.read_bytes():
@@ -64,7 +69,8 @@ def main():
             f"extension list missing dri3/present: {exts[-400:]}"
 
         info = subprocess.run(["glxinfo", "-B", "-display", f":{display}"],
-                              capture_output=True, timeout=30)
+                              capture_output=True, timeout=30,
+                              env=dict(os.environ, DISPLAY=f":{display}"))
         out = info.stdout.decode(errors="replace")
         assert info.returncode == 0, \
             f"glxinfo failed: {info.stderr.decode(errors='replace')[-400:]}"

@@ -17,6 +17,7 @@
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <sys/un.h>
+#include <time.h>
 #include <unistd.h>
 
 #include <openssl/err.h>
@@ -264,10 +265,15 @@ x12_net_accept(void *tls_ctx, const struct x12_net_addr *a, int fd,
         return -1;
     }
     SSL_set_fd(ssl, fd);
-    // the handshake gets one bounded wait: a client that never finishes
-    // it must not hold the slot forever, the poll deadline owns the
-    // pacing and the failure names itself
+    // the handshake gets one absolute deadline: a client that drips a
+    // byte per poll beat must not hold the slot forever, progress does
+    // not buy extra time and the failure names itself
     x12_net_set_nonblock(fd);
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    uint64_t deadline = (uint64_t)ts.tv_sec * 1000ull +
+                        (uint64_t)ts.tv_nsec / 1000000ull +
+                        X12_HANDSHAKE_TIMEOUT_MS;
     int ok = 0;
     for (;;) {
         int rc = SSL_accept(ssl);
@@ -279,12 +285,20 @@ x12_net_accept(void *tls_ctx, const struct x12_net_addr *a, int fd,
         if (err != SSL_ERROR_WANT_READ && err != SSL_ERROR_WANT_WRITE) {
             break;
         }
+        clock_gettime(CLOCK_MONOTONIC, &ts);
+        uint64_t now = (uint64_t)ts.tv_sec * 1000ull +
+                       (uint64_t)ts.tv_nsec / 1000000ull;
+        if (now >= deadline) {
+            tls_log("tls accept handshake timed out");
+            break;
+        }
         struct pollfd pfd;
         pfd.fd = fd;
         pfd.events = err == SSL_ERROR_WANT_READ ? POLLIN : POLLOUT;
         pfd.revents = 0;
-        if (poll(&pfd, 1, X12_HANDSHAKE_TIMEOUT_MS) <= 0) {
-            break;
+        int left = deadline - now > 1000 ? 1000 : (int)(deadline - now);
+        if (poll(&pfd, 1, left) <= 0) {
+            continue;
         }
     }
     if (!ok) {

@@ -60,6 +60,9 @@ struct x12_pool_state {
     size_t size;
     // 1 = server side pixels fed by pool writes, freed with free()
     int net;
+    // backing file of a shm pool, kept open so a carve past the recorded
+    // size can re-stat and widen the mapping; -1 for net pools
+    int fd;
 };
 
 struct x12_buffer_state {
@@ -78,6 +81,11 @@ struct x12_retire {
     uint32_t buffer_id;  // 0 = the frame carried no buffer
     int gpu_read;        // fence is a server-generated completion fd
     int fence;           // sync_file fd, -1 = always ready
+    // first pass this fence failed to signal in, zero until stamped.
+    // a silent fence wedges every release credit behind it and the
+    // whole session stalls on its last frame, so the drain drops the
+    // guard past a grace window
+    int64_t fence_since_ns;
     uint32_t cbs[X12_MAX_CBS];
     uint8_t n_cbs;
     // presentation feedback: the token names this commit and shown_ns
@@ -117,6 +125,12 @@ struct x12_surface_state {
     uint32_t current_scale, current_transform, current_sync;
     int gpu_read; // after acquire, fence may guard an asynchronous GPU read
     int fence;  // guard of the current frame, -1 = none
+    // monotonic stamp of the first compositor pass this fence failed to
+    // signal in, zero while the fence has not been parked yet. a fence
+    // that stays silent past the grace window is a driver lie, the
+    // compositor drops it rather than freezing every repaint of the
+    // surface forever
+    int64_t fence_since_ns;
     uint32_t current_cbs[X12_MAX_CBS];
     uint8_t n_current_cbs;
     // the commit token and the moment this frame reached the screen,

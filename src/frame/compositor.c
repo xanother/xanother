@@ -8,6 +8,7 @@
 #include <fcntl.h>
 #include <errno.h>
 #include <linux/dma-buf.h>
+#include <stdint.h>
 #include <sys/ioctl.h>
 #include <unistd.h>
 #include <stdio.h>
@@ -42,13 +43,16 @@ static int fb_stale;
 static int pres_fds[2] = { -1, -1 };
 static uint32_t pres_strides[2];
 static int pres_front_idx;
+// A busy output may miss the last change before the desktop goes idle.
+// The retained GPU canvas already contains the latest pixels for that head.
+static uint32_t deferred_heads;
 // A GBM submission can outlive the client connection. Keep only the
 // immutable protocol tokens and output masks, never surface pointers.
-static struct {
+static struct present_batch {
     uint64_t token[X12_MAX_VIEWS];
     uint32_t mask[X12_MAX_VIEWS];
     int count;
-} submitted[2];
+} submitted[2], split_submitted[X12_GPU_HEADS][2];
 static uint64_t pres_generation;
 static int mirror_stale;
 enum output_path { PATH_UNKNOWN, PATH_CPU, PATH_READBACK, PATH_GBM, PATH_DIRECT };
@@ -75,11 +79,20 @@ void x12_comp_shutdown(void) {
     x12_gpu_present_shutdown();
     free(fb);
     fb = NULL;
+    fb_w = fb_h = 0;
+    deferred_heads = 0;
 }
 
 void x12_comp_set_size(uint32_t w, uint32_t h) {
     x12_comp_shutdown();
-    fb = calloc((size_t)w * h, sizeof *fb);
+    if (!w || !h || (uint64_t)w * h > (uint64_t)(SIZE_MAX / sizeof *fb)) {
+        fprintf(stderr, "x12-server: canvas size %ux%u refused\n", w, h);
+        ++pres_generation;
+        mirror_stale = 0;
+        last_path = PATH_UNKNOWN;
+        x12_comp_full_damage();
+        return;
+    }
     fb_w = w;
     fb_h = h;
     ++pres_generation;
@@ -190,9 +203,39 @@ static int acquired(struct x12_surface_state *s) {
         return 1;
     struct pollfd p = {.fd = s->fence, .events = POLLIN};
     if (poll(&p, 1, 0) == 1) {
-        if (p.revents & (POLLERR | POLLNVAL)) return 0;
         if (p.revents & POLLIN) return 1;
+        if (p.revents & (POLLERR | POLLNVAL)) {
+            // a dead descriptor never signals: waiting forever would
+            // freeze every repaint of this surface behind a black frame
+            static int warned;
+            if (!warned) {
+                fprintf(stderr, "x12-server: commit fence fd unusable, guard dropped\n");
+                warned = 1;
+            }
+            close(s->fence);
+            s->fence = -1;
+            s->fence_since_ns = 0;
+            return 1;
+        }
         return 0;
+    }
+    // a fence that stays silent past the grace window is a driver lie:
+    // the gpu work finished long ago or will never finish, either way
+    // the only honest recovery is one possibly-torn frame instead of
+    // a permanent black canvas
+    int64_t now = x12_now_ns();
+    if (!s->fence_since_ns) {
+        s->fence_since_ns = now;
+    } else if (now - s->fence_since_ns > 8000000000ll) {
+        static int warned;
+        if (!warned) {
+            fprintf(stderr, "x12-server: commit fence never signaled, guard dropped\n");
+            warned = 1;
+        }
+        close(s->fence);
+        s->fence = -1;
+        s->fence_since_ns = 0;
+        return 1;
     }
     wait_fd = s->fence;
     return 0;
@@ -312,10 +355,13 @@ void x12_comp_scanout_pump(void) {
     while (x12_backend->present_poll && x12_backend->present_poll(&done)) {
         if ((unsigned)done.slot >= 2 || (unsigned)done.out >= X12_OUTPUT_SLOTS) continue;
         uint32_t bit = 1u << done.out;
-        for (int i=0; i<submitted[done.slot].count; i++) {
-            if (!(submitted[done.slot].mask[i] & bit)) continue;
-            submitted[done.slot].mask[i] &= ~bit;
-            x12_output_present(done.out,submitted[done.slot].token[i],
+        // Equal slot numbers on independent heads can be in flight concurrently.
+        struct present_batch *batch = x12_gpu_heads(0) && x12_backend->gpu_head_ready
+            ? &split_submitted[done.out][done.slot] : &submitted[done.slot];
+        for (int i=0; i<batch->count; i++) {
+            if (!(batch->mask[i] & bit)) continue;
+            batch->mask[i] &= ~bit;
+            x12_output_present(done.out,batch->token[i],
                                X12_OUTPUT_PRESENT_KIND_FLIP,done.ts);
         }
     }
@@ -388,10 +434,23 @@ static uint32_t shown_mask(const struct x12_winview *v,
 }
 
 int x12_comp_pass(struct x12_conn *conns, size_t n) {
-    if (!fb) {
-        return 0;
+    if (!fb_w || !fb_h) return 0;
+    // The GBM path doesn't need a system-memory mirror. Allocate only
+    // when CPU composition or a readback actually needs pixels.
+    if (!fb && !x12_gpu_ready()) {
+        fb = calloc((size_t)fb_w * fb_h, sizeof *fb);
+        if (!fb) return 0;
+        full_damage = 1;
     }
     wait_fd = -1;
+    // Never expose a partially acquired desktop while a cursor update
+    // or an unrelated repaint arrives. Leave the damage queued.
+    if (x12_windows_count() == 1) {
+        const struct x12_winview *v = x12_windows_at(0);
+        struct x12_object *obj = x12_objects_get(&v->client->objects, v->surface_id);
+        if (obj && obj->kind == OBJ_SURFACE && obj->as.surface.has_current &&
+            !acquired(&obj->as.surface)) return 0;
+    }
     n_frame_damage = 0;
     if (x12_windows_take_dirty(damage_add)) full_damage = 1;
     // the sprite moves with the pointer and repaints with the frames,
@@ -400,9 +459,14 @@ int x12_comp_pass(struct x12_conn *conns, size_t n) {
     struct x12_conn *sconn = 0;
     uint32_t ssid = 0;
     int have_sprite = sprite_view(&sview, &sconn, &ssid);
-    struct x12_surface_state *cursor = have_sprite ?
-        &x12_objects_get(&sconn->objects, ssid)->as.surface : NULL;
-    if (cursor && !acquired(cursor)) have_sprite = 0;
+    // the sprite surface can die between the view snapshot and this
+    // read, the object lookup answers null and the kind guard keeps a
+    // recycled slot from dereferencing as a surface
+    struct x12_object *sobj = have_sprite ?
+        x12_objects_get(&sconn->objects, ssid) : NULL;
+    struct x12_surface_state *cursor =
+        sobj && sobj->kind == OBJ_SURFACE ? &sobj->as.surface : NULL;
+    if (!cursor || !acquired(cursor)) have_sprite = 0;
     if (x12_backend->cursor) {
         if (have_sprite && cursor->current_scale == 256 && !cursor->current_transform &&
             cursor->current.format == X12_FORMAT_ARGB8888 && cursor->current.pixels &&
@@ -507,12 +571,7 @@ int x12_comp_pass(struct x12_conn *conns, size_t n) {
         }
     }
 
-    int repaint_all = full_damage;
     struct x12_rect clip = { .x = 0, .y = 0, .w = fb_w, .h = fb_h };
-    // nothing changed and nobody forced a repaint: the canvas is fine
-    if (!repaint_all && n_frame_damage == 0) {
-        return 0;
-    }
 
     // repaint: background first, then the window stack bottom to top,
     // the array order is the z order the role machine maintains. the
@@ -520,11 +579,6 @@ int x12_comp_pass(struct x12_conn *conns, size_t n) {
     // the damage covers back into the cpu framebuffer afterwards, so
     // the rest of the pipeline sees the same bytes either way
     int gpu = x12_gpu_ready();
-    // a stale fb widens the paint to everything, the screen stopped
-    // mirroring the cpu framebuffer while the scanout owned it
-    int paint_all = repaint_all || fb_stale;
-    const struct x12_rect *rects = paint_all ? &clip : frame_damage;
-    int n_rects = paint_all ? 1 : n_frame_damage;
     int nw = x12_windows_count();
     struct layer {
         struct x12_surface_state *surface;
@@ -549,6 +603,52 @@ int x12_comp_pass(struct x12_conn *conns, size_t n) {
         surface_view(&s->current, s->current_scale, v->x, v->y, &layers[count].view);
         count++;
     }
+    // layer geometry drift the window stack did not report: the union
+    // of what each layer painted last pass and what it paints now is
+    // damage too, the exposed borders belong to no surface damage. a
+    // client that commits a smaller or larger frame without
+    // acknowledging the configure, a scale flip or a dropped resize
+    // changes the drawn borders while the winview keeps its old
+    // geometry, and the stale border region never enters the damage of
+    // the new frame - the old frame edges stay on screen next to the
+    // new ones, the duplicated window frames
+    static struct x12_view painted[X12_MAX_VIEWS];
+    static struct x12_surface_state *painted_surf[X12_MAX_VIEWS];
+    static int n_painted;
+    if (!full_damage) {
+        for (int i = 0; i < count; i++) {
+            const struct x12_view *p = i < n_painted ? &painted[i] : 0;
+            const struct x12_view *n = &layers[i].view;
+            // the slot tracks one surface: a stack reshuffle moves
+            // surfaces between indices, a pointer mismatch means the
+            // entry is not this layer's last paint and says nothing
+            if (!p || !p->w || !p->h || painted_surf[i] != layers[i].surface)
+                continue;
+            if (p->x == n->x && p->y == n->y && p->w == n->w && p->h == n->h)
+                continue;
+            damage_add(p->x, p->y, p->w, p->h);
+            damage_add(n->x, n->y, n->w, n->h);
+        }
+    }
+    // A flip event can be the only wakeup after a menu disappears. Only
+    // resubmit a skipped head once its other buffer becomes writable.
+    uint32_t retry = 0;
+    if (deferred_heads && x12_backend->gpu_head_ready) {
+        for (int h = 0; h < X12_GPU_HEADS; h++) {
+            if ((deferred_heads & (1u << h)) && x12_backend->gpu_head_ready(h, NULL))
+                retry |= 1u << h;
+        }
+    }
+    if (!full_damage && !n_frame_damage && !retry) {
+        if (have_sprite && !cursor_tex) dma_cpu_access(&cursor->current, 1);
+        x12_gpu_drop_import(cursor_tex);
+        return 0;
+    }
+    // a stale fb widens the paint to everything, the screen stopped
+    // mirroring the cpu framebuffer while the scanout owned it
+    int paint_all = full_damage || fb_stale;
+    const struct x12_rect *rects = paint_all ? &clip : frame_damage;
+    int n_rects = paint_all ? 1 : n_frame_damage;
     for (int k = 0; k < n_rects; k++) {
         struct pieces open = {.n = 1, .r = {rects[k]}};
         // Resolve coverage top down, then preserve normal blending order.
@@ -611,6 +711,11 @@ int x12_comp_pass(struct x12_conn *conns, size_t n) {
     }
     if (have_sprite && !cursor_tex) dma_cpu_access(&cursor->current, 1);
     x12_gpu_drop_import(cursor_tex);
+    for (int i = 0; i < count; i++) {
+        painted[i] = layers[i].view;
+        painted_surf[i] = layers[i].surface;
+    }
+    n_painted = count;
     full_damage = 0;
     fb_stale = 0;
     sprite_last = sview;
@@ -622,9 +727,78 @@ int x12_comp_pass(struct x12_conn *conns, size_t n) {
     // when the backend takes it, the cpu mirror and the cpu present are
     // skipped entirely and only the fallback pays for the round trip
     int atomic_armed = 0;
+    int split_slots[X12_GPU_HEADS];
+    memset(split_slots, -1, sizeof split_slots);
+    int split_armed = 0;
     if (gpu && (pres_fds[0] >= 0 || x12_gpu_heads(0)) && x12_backend->present_gpu) {
         int fence = -1;
         int async = x12_backend->can_fence && x12_backend->can_fence();
+        if (x12_gpu_heads(0) && x12_backend->gpu_head_ready) {
+            // split present: every head folds into its own free slot and
+            // flips at its own refresh, a monitor mid flip is skipped and
+            // catches up on the pass after its flip lands
+            const struct x12_gpu_frame *heads = x12_gpu_heads(0);
+            int armed_heads = 0;
+            for (int h = 0; h < X12_GPU_HEADS; h++) {
+                split_slots[h] = -1;
+                if (!heads[h].width) continue;
+                struct x12_rect bounds = {heads[h].origin_x, heads[h].origin_y,
+                                          heads[h].width, heads[h].height}, overlap;
+                for (int k = 0; k < n_rects; k++) {
+                    if (intersect(bounds, rects[k], &overlap)) {
+                        deferred_heads |= 1u << h;
+                        break;
+                    }
+                }
+                if (!(deferred_heads & (1u << h))) continue;
+                int hs;
+                if (x12_backend->gpu_head_ready(h, &hs)) {
+                    split_slots[h] = hs;
+                    armed_heads++;
+                }
+            }
+            // No changed head is free. Do not switch to CPU scanout while
+            // a flip is outstanding. Protect reads until the canvas is ready.
+            if (!armed_heads && deferred_heads && !retry) {
+                int other_ready = 0;
+                for (int h = 0; h < X12_GPU_HEADS; h++)
+                    if (heads[h].width && x12_backend->gpu_head_ready(h, NULL)) other_ready = 1;
+                if (other_ready) {
+                    x12_gpu_finish();
+                    return 1;
+                }
+            }
+            uint32_t accepted_heads = 0;
+            struct x12_gpu_frame drawn_heads[X12_GPU_HEADS];
+            if (armed_heads &&
+                x12_gpu_copy_fenced_heads(split_slots, drawn_heads, async ? &fence : NULL)) {
+                struct x12_gpu_frame frame = {
+                    .heads = drawn_heads,
+                    .presented_heads = &accepted_heads,
+                    .dmabuf_fd = -1,
+                    .width = fb_w,
+                    .height = fb_h,
+                    .generation = pres_generation,
+                    .fence_fd = fence,
+                    .slot = -1,
+                };
+                if (x12_backend->present_gpu(&frame, rects, n_rects)) {
+                    atomic_armed = 1;
+                    split_armed = 1;
+                    deferred_heads &= ~accepted_heads;
+                    for (int h = 0; h < X12_GPU_HEADS; h++) {
+                        if (!(accepted_heads & (1u << h))) split_slots[h] = -1;
+                        if (split_slots[h] >= 0) {
+                            split_submitted[h][split_slots[h]].count = 0;
+                        }
+                    }
+                    for (int i = 0; i < count; i++)
+                        if (layers[i].texture) guard_read(layers[i].surface, fence);
+                    if (cursor_tex) guard_read(cursor, fence);
+                }
+            }
+            if (fence >= 0) close(fence);
+        } else {
         int back = 1 - pres_front_idx;
         if ((!x12_backend->gpu_slot_ready || x12_backend->gpu_slot_ready(back, pres_generation)) &&
             x12_gpu_copy_fenced(back, async ? &fence : NULL)) {
@@ -650,13 +824,25 @@ int x12_comp_pass(struct x12_conn *conns, size_t n) {
             }
             if (fence >= 0) close(fence);
         }
+        }
     }
     if (atomic_armed) {
         report_path(PATH_GBM);
+        free(fb);
+        fb = NULL;
         mirror_stale = 1;
     } else {
         report_path(gpu ? PATH_READBACK : PATH_CPU);
-        int refresh_all = gpu && mirror_stale;
+        deferred_heads = 0;
+        int refresh_all = gpu && (mirror_stale || !fb);
+        if (!fb) {
+            fb = calloc((size_t)fb_w * fb_h, sizeof *fb);
+            if (!fb) {
+                x12_gpu_finish();
+                full_damage = 1;
+                return 0;
+            }
+        }
         if (refresh_all) {
             // The CPU mirror missed the last atomic frames.
             x12_gpu_readback_band((uint8_t *)fb, fb_w * 4, 0, fb_h);
@@ -677,11 +863,26 @@ int x12_comp_pass(struct x12_conn *conns, size_t n) {
         struct x12_object *o = x12_objects_get(&v->client->objects, v->surface_id);
         if (!o || o->kind != OBJ_SURFACE || !acquired(&o->as.surface)) continue;
         uint32_t outs = shown_mask(v, rects, n_rects);
+        if (split_armed && retry) outs |= retry & shown_mask(v, &clip, 1);
         struct x12_surface_state *s = &o->as.surface;
         if (atomic_armed && x12_backend->present_poll && s->has_frame &&
             s->has_current && !s->shown) {
             uint32_t fresh = outs & ~s->shown_outs;
-            if (fresh && submitted[pres_front_idx].count < X12_MAX_VIEWS) {
+            if (split_armed) {
+                // per head slots: the token rides the slot the head
+                // actually flipped, the landing retires it per output
+                for (int h = 0; fresh && h < X12_GPU_HEADS; h++) {
+                    if (split_slots[h] < 0) continue;
+                    uint32_t bit = 1u << h;
+                    if (!(fresh & bit)) continue;
+                    if (split_submitted[h][split_slots[h]].count >= X12_MAX_VIEWS) continue;
+                    int k = split_submitted[h][split_slots[h]].count++;
+                    split_submitted[h][split_slots[h]].token[k] = s->token;
+                    split_submitted[h][split_slots[h]].mask[k] = bit;
+                    s->shown_outs |= bit;
+                    fresh &= ~bit;
+                }
+            } else if (fresh && submitted[pres_front_idx].count < X12_MAX_VIEWS) {
                 int k = submitted[pres_front_idx].count++;
                 submitted[pres_front_idx].token[k] = s->token;
                 submitted[pres_front_idx].mask[k] = fresh;

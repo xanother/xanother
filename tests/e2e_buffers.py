@@ -88,9 +88,40 @@ def main():
         err = s.wait_for("error")
         assert err["args"]["code"] == "bad-value", err
 
+        # a pool grows on demand: the file only seals against shrink, a
+        # bigger mode truncates the backing file and the next carve
+        # widens the server mapping under the same budget
+        gfd = os.memfd_create("x12-pool-grow", os.MFD_ALLOW_SEALING)
+        os.ftruncate(gfd, 16384)
+        keep = os.dup(gfd)
+        s.request("x12_buffer_manager", "create_shm_pool", 11,
+                  fds=[gfd], fd=0, size=16384, id=40)
+        os.close(gfd)
+        s.register("x12_shm_pool", 40)
+        make_buffer(s, 40, 41, 0, 4, 4, 16, XR24)
+        no_errors(s)
+        # carve past the recorded size without a bigger file refuses
+        s.request("x12_shm_pool", "create_buffer", 40, id=42,
+                  offset=0, width=64, height=65, stride=256, format=XR24)
+        err = s.wait_for("error")
+        assert err["args"]["code"] == "bad-value", err
+        # the session widens the file with the mode, the carve follows
+        os.ftruncate(keep, 16384 + 16384)
+        make_buffer(s, 40, 42, 16384, 64, 64, 256, XR24)
+        no_errors(s)
+        # and past the grown file it still refuses, shrink is sealed
+        # forever: the pool holds 32768 bytes now, 129 rows do not fit
+        s.request("x12_shm_pool", "create_buffer", 40, id=43,
+                  offset=0, width=64, height=129, stride=256, format=XR24)
+        err = s.wait_for("error")
+        assert err["args"]["code"] == "bad-value", err
+        os.close(keep)
+
         # the memory budget refuses pools past the limit and a destroy
         # gives the budget back
-        make_pool(s, POOL_LIMIT - 16384, 22)
+        # pools 20 (16384) and 24 (grown to 32768) already sit in the
+        # budget, the second pool takes what is left
+        make_pool(s, POOL_LIMIT - 49152, 22)
         no_errors(s)
         make_pool(s, 4096, 23)
         err = s.wait_for("error")

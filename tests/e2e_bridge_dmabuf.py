@@ -59,7 +59,8 @@ def main():
         bridge = subprocess.Popen(
             [str(BRIDGE), f":{display}", "-ac", "-noreset"],
             stdout=f, stderr=f,
-            env={"PATH": "/usr/bin:/bin", "X12_BRIDGE_SOCKET": str(SOCK)})
+            env={"LD_LIBRARY_PATH": os.environ.get("LD_LIBRARY_PATH", ""),
+                 "PATH": "/usr/bin:/bin", "X12_BRIDGE_SOCKET": str(SOCK)})
         assert wait_log(OUT, b"screen ready", 20), "bridge never went ready"
         direct = b"screen dmabuf exported" in OUT.read_bytes()
 

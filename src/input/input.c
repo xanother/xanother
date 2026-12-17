@@ -355,8 +355,10 @@ static void route_button(uint32_t button, uint32_t pressed) {
     struct x12_target t = has_grab ? grab_t : target_at(ptr_x, ptr_y);
     if (has_grab && pressed && t.client) {
         int idx = x12_windows_find(t.client, t.surface_id);
-        const struct x12_winview *v = x12_windows_at(idx);
-        int inside = ptr_x >= v->x && ptr_y >= v->y &&
+        // a dying popup lost its window slot already, no view means the
+        // press cannot be inside and the dismiss reroute still applies
+        const struct x12_winview *v = idx >= 0 ? x12_windows_at(idx) : NULL;
+        int inside = v && ptr_x >= v->x && ptr_y >= v->y &&
                      (uint32_t)(ptr_x - v->x) < v->width &&
                      (uint32_t)(ptr_y - v->y) < v->height;
         if (!inside) {

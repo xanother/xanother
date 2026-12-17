@@ -6,6 +6,10 @@
 // root, dix renders into the shared pool and the shadow layer pushes
 // the dirty strips out through this file
 
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
+#include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
 #include <poll.h>
@@ -33,6 +37,11 @@ static int welcomed;
 static uint32_t comp_id, bufman_id, surf_id, pool_id, buf_id, tl_id;
 static uint32_t surf_w, surf_h;
 static void *pool_pix;
+// the pool file stays open: a mode change wider than the mapping grows
+// the mapping in place instead of failing the resize
+static int pool_fd = -1;
+static uint32_t retired_pool_buffer;
+static size_t pool_map_size;
 static int released;
 static uint32_t conf_w, conf_h, conf_serial;
 static int conf_pending;
@@ -160,6 +169,13 @@ static void on_event(x12c *c, const x12c_proxy *p,
             // gate
             for (int i = 0; i < buf_retired_n; i++) {
                 if (buf_retired[i] == p->id) {
+                    if (p->id == retired_pool_buffer) {
+                        // Reclaim the initial SHM frame only after the server
+                        // has stopped reading it. Keep the sparse fallback.
+                        if (x12_bridge_dmabuf_active() && !buf_id)
+                            madvise(pool_pix, pool_map_size, MADV_REMOVE);
+                        retired_pool_buffer = 0;
+                    }
                     x12c_call(session, "x12_buffer", "destroy", p->id,
                               0, 0);
                     buf_retired[i] = buf_retired[--buf_retired_n];
@@ -283,8 +299,13 @@ int x12_bridge_start(const char *sock_path)
         max_w = max_h = X12_BRIDGE_MAX_DEFAULT;
     }
     // Size the first X root before the initial swapchain allocation.
+    // the fullscreen wish agrees with the later set_fullscreen call by
+    // construction: the request goes out unless the operator opted out
+    // with X12_BRIDGE_FULLSCREEN=0, so the sizing must assume the same
+    // answer or the first canvas loses the placement origin and the
+    // server frame shows around the whole desktop
     const char *fullscreen = getenv("X12_BRIDGE_FULLSCREEN");
-    fullscreen_requested = fullscreen && !strcmp(fullscreen, "1");
+    fullscreen_requested = !fullscreen || strcmp(fullscreen, "0") != 0;
     session = x12c_connect(sock_path, on_event);
     if (!session) {
         return 0;
@@ -378,8 +399,18 @@ int x12_bridge_output_setup(uint32_t width, uint32_t height,
 
     // one pool for the session at the maximum geometry, buffers carve
     // at offset zero; a resize re-commits a new carve and the memfd
-    // pages materialize only where dix actually painted
-    size_t pool_size = (size_t)max_w * max_h * 4;
+    // pages materialize only where dix actually painted. the pool starts
+    // at the session geometry rounded up and grows with the mode: the
+    // old worst case mapping held up to 256 megabytes of address space
+    // per session for a desktop that never got that big
+    uint32_t pw = (surf_w + 511u) & ~511u, ph = (surf_h + 511u) & ~511u;
+    if (pw < 1024u) pw = 1024u;
+    if (ph < 768u) ph = 768u;
+    size_t pool_size = (size_t)pw * ph * 4;
+    size_t pool_cap = (size_t)max_w * max_h * 4;
+    if (pool_size > pool_cap) {
+        pool_size = pool_cap;
+    }
     int memfd = x12c_pool_create(session, bufman_id, pool_size,
                                  &pool_id, 0);
     if (memfd < 0) {
@@ -387,11 +418,13 @@ int x12_bridge_output_setup(uint32_t width, uint32_t height,
     }
     pool_pix = mmap(0, pool_size, PROT_READ | PROT_WRITE, MAP_SHARED,
                     memfd, 0);
-    close(memfd);
     if (pool_pix == (void *)-1) {
         pool_pix = NULL;
+        close(memfd);
         return -1;
     }
+    pool_fd = memfd;
+    pool_map_size = pool_size;
     // the buffer rides to the server before the first real copy, the
     // pool starts black so the mapping shows a clean frame
 
@@ -424,8 +457,9 @@ int x12_bridge_output_setup(uint32_t width, uint32_t height,
     if (!fs || strcmp(fs, "0") != 0) {
         x12_arg sf[1] = { { .u64 = 1 } };
         if (x12c_call(session, "x12_toplevel", "set_fullscreen", tl_id,
-                      sf, 1) == 0) {
-            fullscreen_requested = 1;
+                      sf, 1) != 0) {
+            fprintf(stderr,
+                    "X12-BRIDGE: fullscreen refused, the placement frame may show\n");
         }
     }
 
@@ -473,9 +507,35 @@ int x12_bridge_flush(void)
 
 // one resize step: a new carve at offset zero takes the surface, the
 // old buffer joins the retire ring and dies on its first release
+// Grow without overwriting adjacent mappings. The pump fetches the
+// current address on each flush.
+static int pool_grow(size_t need)
+{
+    if (need <= pool_map_size) {
+        return 1;
+    }
+    if (pool_fd < 0 || !pool_pix ||
+        need > (size_t)max_w * max_h * 4) {
+        return 0;
+    }
+    if (ftruncate(pool_fd, (off_t)need) != 0) {
+        return 0;
+    }
+    void *grown = mremap(pool_pix, pool_map_size, need, MREMAP_MAYMOVE);
+    if (grown == MAP_FAILED) {
+        return 0;
+    }
+    pool_pix = grown;
+    pool_map_size = need;
+    return 1;
+}
+
 static int do_resize(uint32_t w, uint32_t h)
 {
     uint32_t nb = 0;
+    if (!pool_grow((size_t)w * h * 4)) {
+        return 0;
+    }
     if (x12c_buffer_create(session, pool_id, 0, w, h,
                            X12_FORMAT_XR24, &nb, 0) != 0) {
         return 0;
@@ -589,17 +649,49 @@ int x12_bridge_preferred_size(uint32_t *w, uint32_t *h)
     return 1;
 }
 
-static int monitor_request(const struct x12_monitor_request *req, struct x12_monitor_reply *reply)
+// A delayed mode list must never acknowledge a subsequent modeset.
+static int monitor_request(struct x12_monitor_request *req, struct x12_monitor_reply *reply)
 {
+    static uint32_t serial;
     if (output_control < 0) return 0;
     struct pollfd p = {.fd = output_control, .events = POLLIN};
-    if (send(output_control, req, sizeof *req, MSG_NOSIGNAL) == (ssize_t)sizeof *req &&
-        poll(&p, 1, 4000) > 0 && (p.revents & POLLIN) &&
-        recv(output_control, reply, sizeof *reply, MSG_TRUNC) == (ssize_t)sizeof *reply)
-        return reply->ok;
-    close(output_control);
-    output_control = -1;
-    return 0;
+    req->serial = ++serial;
+    if (send(output_control, req, sizeof *req, MSG_NOSIGNAL | MSG_DONTWAIT) != (ssize_t)sizeof *req) {
+        // a busy channel just delays the request, a real send error
+        // means the peer is gone and the channel dies for good
+        if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
+            fprintf(stderr, "Xx12: display control channel lost\n");
+            close(output_control);
+            output_control = -1;
+        }
+        return 0;
+    }
+    for (;;) {
+        p.revents = 0;
+        int pr = poll(&p, 1, 4000);
+        if (pr < 0 && errno == EINTR) {
+            continue;
+        }
+        if (pr == 0) {
+            fprintf(stderr, "Xx12: display control request timed out, the channel stays\n");
+            return 0;
+        }
+        if (pr < 0) return 0;
+        ssize_t n = recv(output_control, reply, sizeof *reply, MSG_TRUNC | MSG_DONTWAIT);
+        if (n == (ssize_t)sizeof *reply) {
+            if (reply->serial != req->serial) continue;
+            return reply->ok;
+        }
+        if (n < 0 && (errno == EAGAIN || errno == EINTR)) {
+            continue;
+        }
+        // the server hung up or the reply is garbage: the channel is
+        // gone and nothing will ever answer again
+        fprintf(stderr, "Xx12: display control channel lost\n");
+        close(output_control);
+        output_control = -1;
+        return 0;
+    }
 }
 
 int x12_bridge_output_control(void)
@@ -794,6 +886,7 @@ x12_bridge_dmabuf_attach(int fd, uint32_t stride, uint64_t modifier,
     if (dmabuf_slots == 0 && buf_id) {
         if (buf_retired_n <
             (int)(sizeof buf_retired / sizeof *buf_retired)) {
+            retired_pool_buffer = buf_id;
             buf_retired[buf_retired_n++] = buf_id;
         } else {
             fprintf(stderr, "Xx12: retire ring full, buffer %u leaks\n", buf_id);

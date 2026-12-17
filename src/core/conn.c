@@ -61,23 +61,29 @@ static struct x12_conn *resume_target;
 
 uint64_t x12_conn_mint_session(struct x12_conn *c) {
     // the token names the session across reconnects, it only has to be
-    // unguessable inside the resume window
+    // unguessable inside the resume window. a weak fallback would let a
+    // local peer guess the token and hijack the windows and the scene
+    // presence, so without entropy there is no session at all
     uint64_t token = 0;
     int fd = open("/dev/urandom", O_RDONLY | O_CLOEXEC);
     if (fd >= 0) {
-        if (read(fd, &token, sizeof token) != (ssize_t)sizeof token) {
+        if (read(fd, &token, sizeof token) == (ssize_t)sizeof token) {
+            // zero is the "no session" marker, never hand it out
+            if (token == 0) {
+                token = 1;
+            }
+        } else {
             token = 0;
         }
         close(fd);
     }
     if (token == 0) {
-        // no entropy source: the token is guessable, say so out loud
-        fprintf(stderr, "x12-server: no entropy, session tokens are weak\n");
-        token = (uint64_t)x12_now_ns() ^ ((uint64_t)(uintptr_t)c << 32);
-    }
-    // zero is the "no session" marker, never hand it out
-    if (token == 0) {
-        token = 1;
+        // the connection still runs to the end of its lifetime, but
+        // nothing parks on disconnect: the park gate refuses a zero
+        // token and the resume handler has nothing to find
+        fprintf(stderr, "x12-server: no entropy, session resume disabled\n");
+        c->resume_token = 0;
+        return 0;
     }
     c->resume_token = token;
     return token;

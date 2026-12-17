@@ -1425,6 +1425,41 @@ int x12_gpu_copy_fenced(int idx, int *fence) {
     return 1;
 }
 
+// split present with a slot of its own per head: heads[h] < 0 skips the
+// head this pass, a monitor mid flip keeps scanning its frame while the
+// others fold into their free slots at their own refresh
+int x12_gpu_copy_fenced_heads(const int *slots, struct x12_gpu_frame *drawn_heads, int *fence) {
+    if (fence) *fence = -1;
+    memset(drawn_heads, 0, sizeof *drawn_heads * X12_GPU_HEADS);
+    if (!ready || !slots || !split || !canvas_w ||
+        pres_w != canvas_w || pres_h != canvas_h) return 0;
+    p_glBindFramebuffer(GL_FRAMEBUFFER, copy_fbo);
+    int drawn = 0;
+    for (int h=0; h<X12_GPU_HEADS; h++) {
+        int idx = slots[h];
+        if (idx < 0) continue;
+        if (idx > 1) return 0;
+        const struct x12_gpu_frame *t=&local[idx][h];
+        if (!t->width) continue;
+        struct x12_pres_bo *target=&pres[2*h+idx];
+        if (!target->bo) return 0;
+        p_glFramebufferTexture2D(GL_FRAMEBUFFER,GL_COLOR_ATTACHMENT0,
+                                 GL_TEXTURE_2D,target->tex,0);
+        unorm_draw(1,t);
+        drawn_heads[h] = *t;
+        drawn = 1;
+    }
+    if (!drawn) return 0;
+    // One fence after all draws covers every slice of this frame.
+    if (fence) *fence = native_fence();
+    if (!fence || *fence < 0) p_glFinish();
+    if (p_glGetError() != GL_NO_ERROR) {
+        if (fence && *fence >= 0) { close(*fence); *fence = -1; }
+        return 0;
+    }
+    return 1;
+}
+
 int x12_gpu_present_readback(int idx, uint8_t *out, uint32_t stride_bytes) {
     if (split) return 0; /* A single slot no longer spans the canvas. */
     if (!ready || idx < 0 || idx > 1 || !pres[idx].bo || !canvas_w) {

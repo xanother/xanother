@@ -13,6 +13,7 @@
 
 #include <stdio.h>
 #include <stdlib.h>
+#include <time.h>
 #include <X11/X.h>
 #include <X11/Xproto.h>
 #include <X11/Xos.h>
@@ -58,16 +59,70 @@ static RegionRec pending_damage;
 static int pending_ready;
 static ScreenPtr bridge_screen;
 
+// the pump watchdog: damage that never leaves (a release gate the
+// server stopped feeding, a dmabuf pump that keeps refusing) pins the
+// screen on its startup frame, which is black with a live cursor.
+// past the grace window the dmabuf swapchain retires and the pool
+// pump, whose every byte crosses the wire as shared memory, takes
+// over. the screen comes back even when the whole zero copy chain
+// turned out broken on this gpu
+static int64_t pump_stall_since_ns;
+static int pump_first_frame_logged;
+static int64_t screen_ready_ns;
+
+static int64_t x12_mono_ns(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (int64_t)ts.tv_sec * 1000000000ll + ts.tv_nsec;
+}
+
+static void x12_swapchain_walkback(const char *why) {
+    ScreenPtr pScreen = bridge_screen;
+    ErrorF("Xx12: %s - the dmabuf pump walks back to the cpu pump\n", why);
+    x12_glamor_target_destroy();
+    x12_bridge_dmabuf_reset();
+    if (pScreen) {
+        BoxRec box = {0, 0, pScreen->width, pScreen->height};
+        RegionReset(&pending_damage, &box);
+        uint32_t w = (uint32_t)pScreen->width, h = (uint32_t)pScreen->height;
+        // the pool carve must match the dix geometry again, the resize
+        // re-commits the buffer and the next beat pushes the rows
+        if (!x12_bridge_resize(w, h)) {
+            ErrorF("Xx12: the pool pump resize refused, damage retries\n");
+        }
+    }
+}
+
+static void x12_pump_watchdog(void) {
+    if (!pending_ready || !bridge_screen ||
+        !RegionNotEmpty(&pending_damage)) {
+        pump_stall_since_ns = 0;
+        return;
+    }
+    int64_t now = x12_mono_ns();
+    if (!pump_stall_since_ns) {
+        pump_stall_since_ns = now;
+        return;
+    }
+    if (now - pump_stall_since_ns < 8000000000ll) {
+        return;
+    }
+    pump_stall_since_ns = 0;
+    if (x12_bridge_dmabuf_active()) {
+        x12_swapchain_walkback("damage made no progress for 8 s");
+    } else {
+        ErrorF("Xx12: the frame pump made no progress for 8 s, "
+               "damage retries stay queued\n");
+    }
+}
+
 // an explicit env geometry owns the session size, the mode driven
 // auto resize must not override the operator's choice
 static int geometry_fixed;
 static int kms_layout;
 static Bool cursor_delegated;
 
-// dix signatures for the main loop hooks, kept forward declared for
-// the close path which unregisters them
-static void x12BlockHandler(void *data, void *timeout);
-static void x12WakeupHandler(void *data, int result);
+static ScreenBlockHandlerProcPtr saved_block;
 
 // defined below the randr hooks, called from x12RRScreenSetSize
 static Bool x12ResizeDix(ScreenPtr pScreen, int w, int h);
@@ -158,6 +213,7 @@ x12RRMode(struct x12_monitor_mode m)
 {
     if (!m.width || !m.height) return NULL;
     char name[32];
+    // RandR distinguishes rates by timing. Keep --mode WxH --rate Hz stable.
     snprintf(name, sizeof name, "%ux%u", m.width, m.height);
     uint64_t clock = ((uint64_t)m.width * m.height * m.refresh_millihz + 500) / 1000;
     xRRModeInfo info = {
@@ -200,9 +256,23 @@ x12RRRefreshMode(ScreenPtr pScreen, int w, int h)
         RRModePtr modes[X12_MONITOR_MODES + 1];
         int n = 0;
         if (active) modes[n++] = active;
-        if (kms_layout && x12_bridge_output_control()) {
+        // the connector mode list rides the display control channel
+        // whenever the server has one, listing is not a kms-layout
+        // privilege: xrandr needs the modes on the initial screen and
+        // on every mode wave or it cannot switch anything
+        if (x12_bridge_output_control()) {
             struct x12_monitor_mode available[X12_MONITOR_MODES];
             uint32_t count = x12_bridge_list_modes(o, available);
+            if (!count) {
+                // Preserve the last connector list through transient DRM failures.
+                RROutputPtr rr = x12_rr_output[o];
+                for (int i = 0; i < rr->numModes && n < X12_MONITOR_MODES + 1; i++) {
+                    RRModePtr old = rr->modes[i];
+                    if (old == active) continue;
+                    RRModePtr retained = RRModeGet(&old->mode, old->name);
+                    if (retained) modes[n++] = retained;
+                }
+            }
             for (uint32_t i = 0; i < count; i++) {
                 struct x12_monitor_mode m = available[i];
                 if (m.width > max_w || m.height > max_h ||
@@ -247,8 +317,19 @@ x12RRCrtcSet(ScreenPtr pScreen, RRCrtcPtr crtc, RRModePtr mode, int x,
                 requested.refresh_millihz == o->refresh_millihz &&
                 x == o->org_x && y == o->org_y)
                 return RRCrtcNotify(crtc, mode, x, y, rotation, NULL, numOutputs, outputs);
-            if (!x12_isolate_display_control() || !x12_bridge_configure_output(i, x, y, requested))
+            if (!x12_isolate_display_control()) {
+                // a refused mode change must say so: a silent FALSE reads
+                // as a driver bug in xrandr's output
+                ErrorF("Xx12: crtc %p denied display control for a mode change\n",
+                       (void *)crtc);
                 return FALSE;
+            }
+            if (!x12_bridge_configure_output(i, x, y, requested)) {
+                ErrorF("Xx12: monitor refused %ux%u@%u mHz on %s\n",
+                       requested.width, requested.height,
+                       requested.refresh_millihz, o->name);
+                return FALSE;
+            }
             return RRCrtcNotify(crtc, mode, x, y, rotation, NULL, numOutputs, outputs);
         }
         return FALSE;
@@ -446,6 +527,8 @@ static void
 x12PresentInit(ScreenPtr pScreen)
 {
     x12_present_info.version = PRESENT_SCREEN_INFO_VERSION;
+    // Present copies can run immediately. Scanout remains gated by X12.
+    x12_present_info.capabilities = PresentCapabilityAsync;
     x12_present_info.get_crtc = x12PresentGetCrtc;
     x12_present_info.get_ust_msc = x12PresentGetUstMsc;
     x12_present_info.queue_vblank = x12PresentQueueVblank;
@@ -538,8 +621,7 @@ x12CloseScreen(ScreenPtr pScreen)
         RegionUninit(&pending_damage);
         pending_ready = 0;
         RemoveNotifyFd(x12_bridge_fd());
-        RemoveBlockAndWakeupHandlers(x12BlockHandler, x12WakeupHandler,
-                                     NULL);
+        pScreen->BlockHandler = saved_block;
     }
     free(fb_bits);
     fb_bits = NULL;
@@ -557,6 +639,11 @@ x12CloseScreen(ScreenPtr pScreen)
 static Bool
 x12_pump_boxes(ScreenPtr pScreen, RegionPtr rgn)
 {
+    // a window move or a busy desktop can leave dozens of thin strips
+    // in one region, past this count the bounding box is cheaper than
+    // every strip: fewer damage messages on the wire and fewer row
+    // copies for the same visible result
+    enum { X12_PUMP_BOX_MAX = 24 };
     PixmapPtr pix = pScreen->GetScreenPixmap(pScreen);
     uint32_t w = x12_bridge_surface_width();
     uint32_t h = x12_bridge_surface_height();
@@ -573,12 +660,18 @@ x12_pump_boxes(ScreenPtr pScreen, RegionPtr rgn)
         pScreen->width != (int)w || pScreen->height != (int)h) return FALSE;
     int n = RegionNumRects(rgn);
     BoxPtr boxes = RegionRects(rgn);
+    BoxRec pump_bbox;
+    if (n > X12_PUMP_BOX_MAX) {
+        pump_bbox = *RegionExtents((RegionPtr)rgn);
+        boxes = &pump_bbox;
+        n = 1;
+    }
     if (x12_bridge_dmabuf_active()) {
         // the screen renders into a glamor texture, the scanout reads
         // the linear target top down: the pump blits the damaged boxes
         // into it on the gpu, one blit per box, no row ever crosses
         // the wire
-        x12_glamor_target_blit(pScreen, rgn);
+        if (!x12_glamor_target_blit(pScreen, rgn)) return FALSE;
         int fence = x12_glamor_fence();
         if (fence >= 0 && !x12_bridge_fence(fence)) {
             ErrorF("Xx12: cannot send render fence\n");
@@ -587,12 +680,12 @@ x12_pump_boxes(ScreenPtr pScreen, RegionPtr rgn)
         // the filled buffer goes on the surface, the commit inside the
         // row push shows it and the destination hops to the buffer the
         // server just stopped scanning out
-        x12_bridge_dmabuf_pin(x12_glamor_target_current());
+        if (!x12_bridge_dmabuf_pin(x12_glamor_target_current())) return FALSE;
         for (int i = 0; i < n; i++) {
             x12_bridge_damage_rect(boxes[i].x1, boxes[i].y1, boxes[i].x2, boxes[i].y2);
         }
         if (!x12_bridge_commit()) return FALSE;
-        x12_glamor_target_flip();
+        x12_glamor_target_flip(rgn);
         return TRUE;
     }
     if (x12_glamor_active && x12_glamor_pump(pix, rgn, pool)) {
@@ -627,8 +720,14 @@ static void
 x12FlushDamage(ScreenPtr pScreen)
 {
     if (pScreen && pending_ready && RegionNotEmpty(&pending_damage) &&
-        x12_bridge_gate_open() && x12_pump_boxes(pScreen, &pending_damage))
+        x12_bridge_gate_open() && x12_pump_boxes(pScreen, &pending_damage)) {
         RegionEmpty(&pending_damage);
+        pump_stall_since_ns = 0;
+        if (!pump_first_frame_logged) {
+            pump_first_frame_logged = 1;
+            ErrorF("Xx12: first frame reached the server\n");
+        }
+    }
 }
 
 static void
@@ -637,7 +736,7 @@ x12ShadowUpdate(ScreenPtr pScreen, shadowBufPtr pBuf)
     // Present copies and compositor updates both arrive as screen damage.
     // Keep their union until the bridge has submitted the new frame.
     RegionUnion(&pending_damage, &pending_damage, DamageRegion(pBuf->pDamage));
-    x12FlushDamage(pScreen);
+    (void)pScreen;
 }
 
 // the x12 socket rides the dix main loop through the os notify layer,
@@ -680,12 +779,12 @@ x12NotifyFd(int fd, int ready, void *data)
     }
     // the mode event landed in dispatch, a changed output size moves
     // the dix geometry before the next block handler beat; an explicit
-    // env geometry stays untouched
+    // env geometry stays untouched. the session follows the mode in
+    // both directions: a smaller mode shrinks the desktop, otherwise
+    // the stale larger frame stays behind with black borders
     if (bridge_screen && !geometry_fixed) {
         uint32_t w, h;
         if (x12_bridge_preferred_size(&w, &h) &&
-            (!(kms_layout && x12_bridge_output_control()) ||
-             w > (uint32_t)bridge_screen->width || h > (uint32_t)bridge_screen->height) &&
             ((int)w != bridge_screen->width ||
              (int)h != bridge_screen->height)) {
             x12ResizeDix(bridge_screen, (int)w, (int)h);
@@ -700,28 +799,33 @@ x12NotifyFd(int fd, int ready, void *data)
     if (bridge_screen && x12_bridge_gate_open()) {
         x12_bridge_commit_queued();
     }
-    // parked damage goes out right here too, waiting for the block
-    // handler beat would queue whole repaints behind a busy dix main
-    // loop
-    x12FlushDamage(bridge_screen);
 }
 
 static void
-x12BlockHandler(void *data, void *timeout)
+x12BlockHandler(ScreenPtr screen, void *timeout)
 {
+    // Shadow accumulates the current X batch in its screen handler. Publishing
+    // on a socket wakeup or in a global handler can send the previous region
+    // before the new position and the exposed background have been merged.
+    screen->BlockHandler = saved_block;
+    screen->BlockHandler(screen, timeout);
+    saved_block = screen->BlockHandler;
+    screen->BlockHandler = x12BlockHandler;
     // the heartbeat flush: requests queued between readable moments of
     // the x12 socket would otherwise wait for data that never comes
     x12_bridge_flush();
     // a resize the gate refused goes out on the first open beat
     x12_bridge_commit_queued();
     x12FlushDamage(bridge_screen);
-}
-
-static void
-x12WakeupHandler(void *data, int result)
-{
-    (void)data;
-    (void)result;
+    x12_pump_watchdog();
+    // one shot: a session that never pushed a frame names the fact,
+    // the screen stays on the black startup frame otherwise
+    if (!pump_first_frame_logged && pending_ready && screen_ready_ns &&
+        x12_mono_ns() - screen_ready_ns > 15000000000ll) {
+        pump_first_frame_logged = 1;
+        ErrorF("Xx12: no frame reached the server in 15 s, the display "
+               "keeps the black startup frame\n");
+    }
 }
 
 // the dix half of a session resize: the same backing pixmap retargets
@@ -787,7 +891,7 @@ x12_swapchain_rebuild(ScreenPtr pScreen, uint32_t w, uint32_t h)
     }
     // the blit destination hops to the second buffer, the first pump
     // frame lands beside the live scanout instead of on top of it
-    x12_glamor_target_flip();
+    x12_glamor_target_flip(NULL);
     dmabuf_w = w;
     dmabuf_h = h;
     return TRUE;
@@ -871,9 +975,11 @@ x12ResizeDix(ScreenPtr pScreen, int w, int h)
     SetRootClip(pScreen, ROOT_CLIP_FULL);
     RRScreenSizeNotify(pScreen);
     update_desktop_dimensions();
-    // the mode follows the session, xrandr clients re-read the output
-    if (!(kms_layout && x12_bridge_output_control()))
-        x12RRRefreshMode(pScreen, w, h);
+    // the mode follows the session, xrandr clients re-read the output.
+    // the kms control session lists the connector modes here too: a
+    // later geometry wave is not guaranteed, the outputs may have been
+    // fully described before the screen existed
+    x12RRRefreshMode(pScreen, w, h);
     // damage rects of the old geometry mean nothing on the new one,
     // the fresh root paint reopens the whole frame
     RegionReset(&pending_damage, &box);
@@ -1096,9 +1202,10 @@ x12ScreenInit(ScreenPtr pScreen, int argc, char **argv)
     }
     RegionInit(&pending_damage, NullBox, 1);
     pending_ready = 1;
+    screen_ready_ns = x12_mono_ns();
     SetNotifyFd(x12_bridge_fd(), x12NotifyFd, X_NOTIFY_READ, NULL);
-    RegisterBlockAndWakeupHandlers(x12BlockHandler, x12WakeupHandler,
-                                   NULL);
+    saved_block = pScreen->BlockHandler;
+    pScreen->BlockHandler = x12BlockHandler;
     x12_saved_create_res = pScreen->CreateScreenResources;
     pScreen->CreateScreenResources = x12CreateScreenResources;
     bridge_screen = pScreen;

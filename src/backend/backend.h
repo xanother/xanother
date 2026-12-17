@@ -44,6 +44,7 @@ struct x12_output_event {
 struct x12_gpu_frame {
     // When non-null, one local-origin scanout per physical output slot.
     const struct x12_gpu_frame *heads;
+    uint32_t *presented_heads; // optional output mask of accepted split commits
     int32_t origin_x, origin_y;
     int fence_fd; // borrowed until present_gpu returns, -1 if already complete
     int dmabuf_fd;
@@ -105,6 +106,10 @@ struct x12_backend_ops {
     int (*cursor)(int32_t x, int32_t y, uint32_t w, uint32_t h,
                   const uint8_t *pixels, uint32_t stride, uint64_t serial);
     int (*gpu_slot_ready)(int slot, uint64_t generation);
+    // split present: the slot each head may fold into right now, 1 when
+    // the head is free and *slot carries it, 0 while the head still
+    // scans or flips. lets every monitor follow its own refresh
+    int (*gpu_head_ready)(int head, int *slot);
     // presents a gpu folded frame straight to the screen without a cpu
     // round trip, 1 when the frame went out and the cpu mirror can be
     // skipped, 0 when the caller must composite. may be NULL

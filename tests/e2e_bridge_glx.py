@@ -61,8 +61,10 @@ def colored_pixels():
 def main():
     PPM.unlink(missing_ok=True)
     OUT.unlink(missing_ok=True)
+    node = os.getenv("X12_GPU_NODE")
+    gpu = ("--gpu-node", node) if node else ()
     proc = cc.spawn_server(ROOT / "build" / "x12-server", SOCK,
-                           extra_args=("--ppm", str(PPM),
+                           extra_args=(*gpu, "--no-libinput", "--ppm", str(PPM),
                                        "--width", str(W),
                                        "--height", str(H)))
     time.sleep(0.3)
@@ -75,24 +77,38 @@ def main():
         bridge = subprocess.Popen(
             [str(BRIDGE), f":{display}", "-ac", "-noreset"],
             stdout=f, stderr=f,
-            env={"PATH": "/usr/bin:/bin", "X12_BRIDGE_SOCKET": str(SOCK)})
+            env={"LD_LIBRARY_PATH": os.environ.get("LD_LIBRARY_PATH", ""),
+                 "PATH": "/usr/bin:/bin", "X12_BRIDGE_SOCKET": str(SOCK),
+                 **({"X12_BRIDGE_RENDER_NODE": node} if node else {})})
         deadline = time.monotonic() + 10
         while time.monotonic() < deadline and not xsock.exists():
             time.sleep(0.05)
         assert xsock.exists(), "x socket never appeared"
 
+        client_env = dict(os.environ, DISPLAY=f":{display}")
+        zink = os.getenv("X12_TEST_ZINK") == "1"
+        if zink:
+            import runpy
+            settings = runpy.run_path(str(ROOT / "tools/x12-app"))
+            client_env.update(settings["profile"]("steam", "zink")[0])
+        else:
+            client_env["LIBGL_ALWAYS_SOFTWARE"] = "1"
         info = subprocess.run(["glxinfo", "-B", "-display", f":{display}"],
-                              capture_output=True, timeout=20)
+                              capture_output=True, timeout=20, env=client_env)
         out = info.stdout.decode(errors="replace")
         assert info.returncode == 0, \
             f"glxinfo failed: {info.stderr.decode(errors='replace')[-400:]}"
         assert "direct rendering: Yes" in out, \
-            f"no direct rendering: {out}"
+            f"no direct rendering: {out} {info.stderr!r}"
 
+        if zink:
+            renderer = next(line for line in out.splitlines() if "OpenGL renderer" in line)
+            print(renderer)
+            assert "zink" in renderer.lower(), renderer
         gears = subprocess.Popen(
             ["glxgears", "-display", f":{display}", "-info"],
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-            env={**os.environ, "LIBGL_ALWAYS_SOFTWARE": "1"})
+            env=client_env)
         deadline = time.monotonic() + 20
         hits = 0
         while time.monotonic() < deadline:

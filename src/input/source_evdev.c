@@ -34,7 +34,23 @@ static struct x12_evdev devs[X12_EVDEV_MAX];
 static int n_devs;
 
 // relative motion accumulates between SYN REPORT batches, that is how
-// real evdev streams carry a single pointer move
+// real evdev streams carry a single pointer move. a wedged or hostile
+// device node must not overflow the signed accumulators, saturating
+// keeps the undefined behavior out of the additions
+static int32_t sat_add32(int32_t a, int32_t b) {
+    int64_t r = (int64_t)a + (int64_t)b;
+    if (r > INT32_MAX) return INT32_MAX;
+    if (r < INT32_MIN) return INT32_MIN;
+    return (int32_t)r;
+}
+
+static int32_t sat_mul32(int32_t a, int32_t b) {
+    int64_t r = (int64_t)a * (int64_t)b;
+    if (r > INT32_MAX) return INT32_MAX;
+    if (r < INT32_MIN) return INT32_MIN;
+    return (int32_t)r;
+}
+
 static int32_t rel_x, rel_y;
 
 int x12_evdev_add(const char *path) {
@@ -89,8 +105,8 @@ static void push_motion(void) {
         py = (int32_t)(h / 2);
         centered = 1;
     }
-    px += rel_x;
-    py += rel_y;
+    px = sat_add32(px, rel_x);
+    py = sat_add32(py, rel_y);
     uint32_t w, h;
     x12_windows_output(&w, &h);
     if (px < 0) {
@@ -197,10 +213,10 @@ static void push_axis(uint16_t code, int32_t value) {
     e.kind = IN_AXIS;
     if (code == REL_WHEEL) {
         e.axis = ax_vertical;
-        e.value = value * WHEEL_ONE;
+        e.value = sat_mul32(value, WHEEL_ONE);
     } else if (code == REL_HWHEEL) {
         e.axis = ax_horizontal;
-        e.value = value * WHEEL_ONE;
+        e.value = sat_mul32(value, WHEEL_ONE);
     } else {
         return;
     }
@@ -211,9 +227,9 @@ static void feed(struct x12_evdev *d, const struct input_event *ev) {
     switch (ev->type) {
     case EV_REL:
         if (ev->code == REL_X) {
-            rel_x += ev->value;
+            rel_x = sat_add32(rel_x, ev->value);
         } else if (ev->code == REL_Y) {
-            rel_y += ev->value;
+            rel_y = sat_add32(rel_y, ev->value);
         } else if (ev->code == REL_WHEEL || ev->code == REL_HWHEEL) {
             push_axis(ev->code, ev->value);
         }

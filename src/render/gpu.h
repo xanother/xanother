@@ -75,6 +75,8 @@ int x12_gpu_setup_checked(uint32_t w, uint32_t h, int fds[2],
 uint64_t x12_gpu_present_modifier(int idx);
 // Caller owns the native fence fd. -1 indicates synchronous completion.
 int x12_gpu_copy_fenced(int idx, int *fence);
+// per-head fold: slots[h] is the target slot of head h, -1 skips it
+int x12_gpu_copy_fenced_heads(const int *slots, struct x12_gpu_frame *drawn_heads, int *fence);
 void x12_gpu_finish(void);
 
 // allocates two linear scanout bos of the canvas size on the gbm device

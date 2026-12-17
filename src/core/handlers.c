@@ -62,23 +62,38 @@ static int handle_hello(struct x12_conn *c, uint32_t object, const x12_arg *args
         return 0;
     }
     // session policy is a server decision, the skeleton grants seat and
-    // output info but never screencopy
+    // output info but never screencopy. over the network the seat is an
+    // explicit opt-in: a remote peer must not take the keyboard and the
+    // pointer by just connecting, X12_NET_SEAT=1 turns it back on
     uint32_t caps[2] = { X12_CAPABILITY_SEAT, X12_CAPABILITY_OUTPUT_INFO };
+    size_t n_caps = 2;
     c->caps = (1u << X12_CAPABILITY_SEAT) | (1u << X12_CAPABILITY_OUTPUT_INFO);
+    if (c->net) {
+        const char *allow = getenv("X12_NET_SEAT");
+        if (!allow || strcmp(allow, "1") != 0) {
+            n_caps = 1;
+            caps[0] = X12_CAPABILITY_OUTPUT_INFO;
+            c->caps = 1u << X12_CAPABILITY_OUTPUT_INFO;
+            fprintf(stderr, "x12-server: network client gets no seat, X12_NET_SEAT=1 allows it\n");
+        }
+    }
     x12_arg w[2] = {
-        { .array = (const uint8_t *)caps, .array_len = 2 },
+        { .array = (const uint8_t *)caps, .array_len = (uint32_t)n_caps },
         { .u64 = X12_CORE_VERSION },
     };
     if (x12_conn_event(c, x12_iface_find("x12_connection"), "welcome",
                        X12_OBJ_ID_CONNECTION, w, 2) != 0) {
         return -1;
     }
-    // the token keeps this session findable after a disconnect
+    // the token keeps this session findable after a disconnect, a
+    // minting failure means no session at all and nothing is parked
     uint64_t token = x12_conn_mint_session(c);
-    x12_arg st[1] = { { .u64 = token } };
-    if (x12_conn_event(c, x12_iface_find("x12_connection"), "session",
-                       X12_OBJ_ID_CONNECTION, st, 1) != 0) {
-        return -1;
+    if (token != 0) {
+        x12_arg st[1] = { { .u64 = token } };
+        if (x12_conn_event(c, x12_iface_find("x12_connection"), "session",
+                           X12_OBJ_ID_CONNECTION, st, 1) != 0) {
+            return -1;
+        }
     }
     // the client learns the global set from registry.global events, one
     // per advertised instance

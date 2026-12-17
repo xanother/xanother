@@ -284,8 +284,13 @@ def main():
         assert mods["args"]["mods_depressed"] == 0, mods
 
         # phase 5: a wheel notch is one axis event and an immediate
-        # frame, the frame delimits the scroll group
+        # frame, the frame delimits the scroll group. the hover the
+        # popup dismissal cleared rides the same pointer event: the
+        # enter lands first, the axis follows it
         send("axis vertical 512")
+        ev = expect(s, "enter", 14)
+        assert ev["args"]["surface"] == 25, ev
+        assert ev["args"]["x"] == 16 * 256 and ev["args"]["y"] == 16 * 256, ev
         ev = expect(s, "axis", 14)
         assert ev["args"] == {"axis": "vertical-scroll", "value": 512}, ev
         expect(s, "frame", 14)
@@ -299,7 +304,8 @@ def main():
         s.request("x12_pointer", "set_cursor", 14, serial=0, surface=28,
                   hotspot_x=2, hotspot_y=3)
         send("motion 40 40")
-        expect(s, "enter", 14)  # hover re-enters after the grab released it
+        # the hover re-enter already rode the phase 5 axis beat, the
+        # grab release cleared it and the next pointer event restored it
         expect(s, "motion", 14)
 
         def check_sprite(frame):

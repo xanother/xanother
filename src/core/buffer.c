@@ -42,9 +42,11 @@ int x12_pool_create(struct x12_conn *c, uint32_t id, int fd, uint32_t size) {
     }
     // a pool the client can still truncate is a crash waiting to
     // happen: shrink the file under the mapping and the compositor
-    // takes a sigbus reading pixels. sealed memfds cannot do that,
-    // everything else is refused
-    if (fcntl(fd, F_ADD_SEALS, F_SEAL_SHRINK | F_SEAL_GROW) != 0) {
+    // takes a sigbus reading pixels. shrink stays sealed, growth stays
+    // legal so a session can widen its pool with the mode instead of
+    // holding the worst case forever; every carve past the recorded
+    // size re-stats the file and widens the mapping under the budget
+    if (fcntl(fd, F_ADD_SEALS, F_SEAL_SHRINK) != 0) {
         close(fd);
         return X12_ERROR_CODE_BAD_VALUE;
     }
@@ -57,8 +59,8 @@ int x12_pool_create(struct x12_conn *c, uint32_t id, int fd, uint32_t size) {
         return X12_ERROR_CODE_BAD_VALUE;
     }
     uint8_t *map = mmap(0, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-    close(fd);
     if (map == MAP_FAILED) {
+        close(fd);
         return X12_ERROR_CODE_OUT_OF_MEMORY;
     }
     if (x12_objects_alloc(&c->objects, id, OBJ_SHM_POOL,
@@ -69,6 +71,7 @@ int x12_pool_create(struct x12_conn *c, uint32_t id, int fd, uint32_t size) {
     struct x12_object *o = x12_objects_get(&c->objects, id);
     o->as.pool.map = map;
     o->as.pool.size = size;
+    o->as.pool.fd = fd;
     c->pool_bytes += size;
     return 0;
 }
@@ -96,6 +99,7 @@ int x12_pool_create_net(struct x12_conn *c, uint32_t id, uint32_t size) {
     o->as.pool.map = map;
     o->as.pool.size = size;
     o->as.pool.net = 1;
+    o->as.pool.fd = -1;
     c->pool_bytes += size;
     return 0;
 }
@@ -133,6 +137,9 @@ void x12_pool_destroy(struct x12_conn *c, uint32_t id) {
     else {
         munmap(o->as.pool.map, o->as.pool.size);
     }
+    if (o->as.pool.fd >= 0) {
+        close(o->as.pool.fd);
+    }
     c->pool_bytes -= o->as.pool.size;
     x12_objects_free(&c->objects, id);
 }
@@ -148,9 +155,32 @@ int x12_buffer_create(struct x12_conn *c, uint32_t pool_id, uint32_t id,
     // the carve must sit inside the pool and the stride must cover a row,
     // every product is widened so a hostile size cannot wrap past the check
     if (bpp == 0 || width == 0 || height == 0 ||
-        stride < (uint64_t)width * bpp ||
-        (uint64_t)stride * height + offset > p->as.pool.size) {
+        stride < (uint64_t)width * bpp) {
         return X12_ERROR_CODE_BAD_VALUE;
+    }
+    uint64_t need = (uint64_t)stride * height + offset;
+    if (need > p->as.pool.size) {
+        // the pool grew on the client side: the file only sealed against
+        // shrink, so the real size can be past the recorded one. widen
+        // the mapping under the same budget a fresh pool would pass,
+        // never map more than this carve needs
+        if (!p->as.pool.net && p->as.pool.fd >= 0) {
+            struct stat st;
+            if (fstat(p->as.pool.fd, &st) == 0 &&
+                (uint64_t)st.st_size >= need &&
+                c->pool_bytes - p->as.pool.size + need <= X12_POOL_LIMIT) {
+                void *grown = mremap(p->as.pool.map, p->as.pool.size,
+                                     (size_t)need, MREMAP_MAYMOVE);
+                if (grown != MAP_FAILED) {
+                    c->pool_bytes += (uint64_t)need - p->as.pool.size;
+                    p->as.pool.map = grown;
+                    p->as.pool.size = (size_t)need;
+                }
+            }
+        }
+        if (need > p->as.pool.size) {
+            return X12_ERROR_CODE_BAD_VALUE;
+        }
     }
     if (x12_objects_alloc(&c->objects, id, OBJ_BUFFER,
                           x12_iface_find("x12_buffer")) != 0) {

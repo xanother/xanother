@@ -77,8 +77,7 @@ The installer never stops or reconfigures the display manager.
 One command that checks dependencies, builds, runs the tests and installs:
 
 ```
-sh tools/setup-gdm.sh          # GDM, run as your regular user
-sh tools/setup-dm.sh           # SDDM, Plasma Login Manager, LightDM, greetd, ly
+sh tools/setup-dm.sh           # run as your regular user: GDM, SDDM, Plasma Login Manager, LightDM, greetd, ly
 sh tools/setup-dm.sh sddm      # name it if detection fails
 ```
 
@@ -116,6 +115,8 @@ sh tools/x12start -ppm frame.ppm      # keep the frame on disk
 Options: `-d` display for the bridge, `-s` canvas size, `-sock` listen address, `-ppm`, `-kms`, `-gpu` / `-no-gpu`, `-grants` (comma-separated process names the isolation lets see the window tree). with neither `-ppm` nor `-kms` the picture goes to the real drm screen when there is one and falls back to a ppm file when there is not - the path is printed at startup. the drm screen needs a free card, so stop the login manager and run from a tty, exactly like startx. the x keyboard compiler (`x11-xkb-utils` on deb, `xorg-xkbcomp` on arch) is needed to build the keymap.
 
 The launcher requests GL when a render node exists. The server first checks driver-selected modifiers against active KMS planes, then tries a linear GBM pair. If that fails, it reads the GL canvas back into CPU memory. Use `-no-gpu` for CPU composition. The log shows the selected path.
+
+Every GPU session heals itself instead of staying black. A bridge pump that makes no progress for 8 seconds retires the zero-copy dmabuf swapchain and walks back to the shared-memory pump; a GBM flip the kernel never confirms for 10 seconds retires the atomic present and the session finishes frames through the GL readback into the dumb-buffer chains; a commit fence that never signals is dropped after the same grace window. Each verdict names itself in the log (`Xx12: ... walks back to the cpu pump`, `kms: gbm flip never landed in 10 s`, `commit fence never signaled`), so `x12-session --last-log` always says which hardware path refused to work.
 
 desktop shells (xfce, kde, gnome, mate, lxqt panels and daemons) come granted by default - they read the ewmh properties off the root window and starve without them; a full desktop session starts like `sh tools/x12start -kms dbus-run-session -- xfce4-session`.
 
@@ -173,6 +174,61 @@ an electron app that itself shares the screen (screenshot pickers, discord, zoom
 
 diagnostics: `sh tools/check-apps.sh` checks the environment; session logs live in `~/.local/state/x12/` - the `authority=<name>.auth` line in an application log means the app group was issued, `authority=Xauthority` means it was not; the kms/bridge log names processes denied the root event mask (`X12: root event mask denied for ...`).
 
-## License
+## Hardening and performance notes
+
+Security defaults, no configuration needed:
+
+- The unix socket verifies the peer credential: a client whose uid is
+  neither the server owner nor root is refused with a log line.
+- Over `tcp:`/`tls:` the greeting grants output-info only; the seat
+  (keyboard and pointer) rides with `X12_NET_SEAT=1`.
+- Session resume tokens come from the kernel entropy pool. Without it
+  sessions are not parked at all instead of parking under a guessable
+  token.
+- The TLS handshake runs under one absolute 10 second deadline.
+
+Performance behaviour worth knowing:
+
+- KMS sessions present each monitor separately: a 60 Hz and a 144 Hz
+  screen flip on their own vblank, a monitor mid flip never paces the
+  others. `xrandr` lists and switches modes per output through the
+  display control channel.
+- The bridge pool starts at the session geometry rounded up and grows
+  with the mode instead of holding the worst-case mapping.
+- Electron apps launched plainly (`sh tools/x12-app code`) get one
+  automatic retry with the compat flags when the gpu mode dies within
+  the first seconds, so the usual launch command is enough.
+
 
 MIT. Copyright (c) lezginskiy [xanother-x12@proton.me](mailto:xanother-x12@proton.me).
+
+### Сравнение оконных GLES-клиентов (17 декабря 2026)
+
+`sh tools/bench-session.sh wayland|xwayland|x11|x12` (выберите один режим).
+Нужны glmark2-es2 и glmark2-es2-wayland. Один прогон glmark2 2023.01, окно
+800×600, FIFO, три сцены по 3 секунды, RTX 3070 Ti, NVIDIA 620.85.02:
+
+| Путь | build / texture / shading, FPS клиента |
+|---|---|
+| Wayland | 154 / 169 / 192 |
+| Xwayland в той же сессии | 201 / 200 / 200 |
+| X12 в окне 1024×768, NVIDIA → CPU readback → Xwayland | 61 / 61 / 61 |
+
+Это не число кадров, показанных монитором, и не задержка перетаскивания.
+Для прямого сравнения войдите отдельно в Xorg и X12 (KMS) на том же мониторе,
+с той же частотой и GPU, и повторите тесты несколько раз. Здесь эти два режима
+не измерялись. На машине с несколькими GPU убедитесь по логу, что Xx12 и
+x12-server используют одну карту: в первом пробном оконном запуске X12 выбрал
+AMD для композиции, NVIDIA для моста и не смог импортировать буфер.
+
+Проверка остатков окон: `build/c_compositor_damage` сравнивает кадр со свежей
+отрисовкой, включая переполнение списка повреждений при изменении геометрии.
+Отдельный тест моста читает результат сервера, а не пиксели клиента:
+
+```sh
+cc -O2 tests/c_bridge_move_pixels.c -o build/c_bridge_move_pixels -lX11
+t=$(mktemp -d)
+# Выберите свободный DISPLAY и при необходимости укажите X12_GPU_NODE своей карты.
+X12_BRIDGE_FULLSCREEN=1 X12_DESKTOP_COORDS=1 sh tools/x12start -gpu -d :96 \
+  -s 800x480 -sock "$t/s" -ppm "$t/frame.ppm" build/c_bridge_move_pixels "$t/frame.ppm"
+```
