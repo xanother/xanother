@@ -7,6 +7,7 @@
 # the pointer leaves its window - the query pointer cloak freezes it
 
 import os
+import shutil
 import subprocess
 import sys
 import time
@@ -192,8 +193,10 @@ def main():
         assert frozen_a == frozen_b, \
             "xeyes still tracks the cursor outside its window"
 
-    # session two: xwininfo is granted, the same query sees the world
-    for display, xd, send in run_session("xwininfo"):
+    # session two: xwininfo is granted by executable path (a claimed
+    # comm name is never trusted), the same query sees the world
+    grants = shutil.which("xwininfo") or "/usr/bin/xwininfo"
+    for display, xd, send in run_session(grants):
         tree = subprocess.run(["xwininfo", "-display", f":{display}",
                                "-root", "-children"],
                               capture_output=True, text=True, timeout=10)

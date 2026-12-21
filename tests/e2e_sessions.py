@@ -6,6 +6,7 @@
 # window has a deadline, and when a whole server dies the client
 # rebuilds its state on a new one - client side migration
 
+import os
 import struct
 import sys
 import time
@@ -25,7 +26,8 @@ W = H = 16
 
 def session_handshake(s):
     # like handshake but keeps the resume token
-    s.request("x12_connection", "hello", 1, idl_major=1, idl_minor=0)
+    s.request("x12_connection", "hello", 1, idl_major=1, idl_minor=0,
+              auth=os.environ.get("X12_AUTH_TOKEN", ""))
     welcome = s.wait_for("welcome")
     assert welcome["args"]["server_version"] == 1, welcome
     token = s.wait_for("session")["args"]["token"]
@@ -209,6 +211,8 @@ def client_side_migration(idl):
 
 def main():
     idl = load_idl(ROOT / "spec" / "x12-core.yaml")
+    os.environ.setdefault("X12_AUTH_TOKEN", "x12-test-token-0123456789")
+    os.environ.setdefault("X12_ALLOW_PLAIN_TCP", "1")
     resume_keeps_the_session(idl)
     resume_window_closes(idl)
     client_side_migration(idl)

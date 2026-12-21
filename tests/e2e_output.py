@@ -30,7 +30,7 @@ def stage(msg):
 
 
 def handshake(s):
-    s.request("x12_connection", "hello", 1, idl_major=1, idl_minor=0)
+    s.request("x12_connection", "hello", 1, idl_major=1, idl_minor=0, auth="")
     s.wait_for("welcome")
     for _ in range(5):
         s.wait_for("global")
@@ -53,6 +53,11 @@ def main():
     try:
         s = cc.Session(SOCK, idl)
         handshake(s)
+        other = cc.Session(SOCK, idl)
+        handshake(other)
+        bind(other, "x12_output", 2, 3)
+        for event in ("mode", "geometry", "scale", "name"):
+            other.wait_for(event)
 
         stage("output global binds and announces its screen")
         bind(s, "x12_output", 2, 3)
@@ -102,6 +107,7 @@ def main():
         assert pr["args"]["commit_token"] == t0, (pr, t0)
         assert pr["args"]["kind"] == "copy", pr  # the headless path copies
         assert pr["timestamp_ns"] > 0
+        assert not [event for event in other.drain() if event["name"] == "present"]
         print("  - present token %d kind copy at ns %d" % (
             pr["args"]["commit_token"], pr["timestamp_ns"]))
 
@@ -164,6 +170,7 @@ def main():
         print("  - pixel check ok")
 
         s.close()
+        other.close()
     finally:
         proc.terminate()
         try:

@@ -9,8 +9,6 @@
 
 import os
 import re
-import shutil
-import runpy
 import subprocess
 import sys
 import time
@@ -29,10 +27,7 @@ BRIDGE = ROOT / "build" / "vendor" / "xserver" / "build" / "hw" / "x12" / "Xx12"
 
 # the headless bench runs two heads of W x H, they tile into the
 # 2W x H canvas the root covers
-mixed = "--mixed" in sys.argv
-W, H = (3440, 1440) if mixed else (400, 300)
-W2, H2 = (1920, 1080) if mixed else (W,H)
-TOTAL = W + W2
+W, H = 400, 300
 
 
 def free_display():
@@ -52,70 +47,42 @@ def open_fifo():
     raise AssertionError("input fifo never opened")
 
 
-SERVER_LOG = OUT.with_name("multiout-server.log")
-
-
-def snapshot():
-    # Both heads must pass in the same complete frame. The PPM writer
-    # truncates before writing the header, then streams one row at a time.
+def ppm_pixels():
     try:
         raw = PPM.read_bytes()
-    except OSError as err:
-        return None, str(err)
-    header = f"P6\n{TOTAL} {H}\n255\n".encode()
-    if not raw.startswith(header):
-        return None, f"unexpected PPM header {raw[:24]!r}, size={len(raw)}"
-    size = len(raw)-len(header)
-    if size != TOTAL*H*3:
-        return None, f"incomplete PPM: {size}/{TOTAL*H*3} bytes"
-    pixels = memoryview(raw)[len(header):]
-    counts, centers = [], []
-    for x0,width,height in ((0,W,H),(W,W2,H2)):
-        middle = (height//2*TOTAL + x0 + width//2)*3
-        centers.append(bytes(pixels[middle:middle+3]).hex())
-        hits = 0
-        for y in range(0,height,4):
-            start = (y*TOTAL+x0)*3
-            for i in range(start,start+width*3,12):
-                if pixels[i]>200 and pixels[i+1]<60 and pixels[i+2]<60:
-                    hits+=1
-        counts.append(hits)
-    return counts, f"PPM {TOTAL}x{H} red={counts} center RGB={centers}"
+        head, _, rest = raw.partition(b"255\n")
+        dims = head.split(b"\n")[1].split()
+        return (int(dims[0]), int(dims[1])), rest
+    except (IndexError, ValueError):
+        return None, None
 
 
-def devices():
-    if not mixed or "--cpu" in sys.argv:
-        return (), {}
-    launcher = runpy.run_path(str(ROOT/"tools/x12-session"))
-    rows = list(launcher["cards"]())
-    print("DRM inventory",rows,flush=True)
-    try:
-        card,render = launcher["select_pair"](rows)
-    except RuntimeError:
-        print("No connected DRM pair, testing default EGL path",flush=True)
-        return ("--gpu",), {}
-    print("Paired Xx12 and X12",card,render,flush=True)
-    return ("--gpu-node",render), {"X12_BRIDGE_CARD":card,"X12_BRIDGE_RENDER_NODE":render}
+def head_red(head):
+    # red pixel count of one head strip of the server frame
+    d, pix = ppm_pixels()
+    if d != (2 * W, H) or pix is None or len(pix) != 2 * W * H * 3:
+        return 0
+    x0 = head * W
+    n = 0
+    for y in range(0, H, 4):
+        for x in range(x0, x0 + W, 4):
+            i = (y * 2 * W + x) * 3
+            if pix[i] > 200 and pix[i + 1] < 60 and pix[i + 2] < 60:
+                n += 1
+    return n
 
 
 def main():
-    missing = [n for n in ("xrandr","xdpyinfo","xsetroot") if not shutil.which(n)]
-    if missing:
-        sys.exit("Fedora: sudo dnf install " + " ".join("/usr/bin/"+n for n in missing))
-    gpu, settings = devices()
-    if "--shm" in sys.argv or "--cpu" in sys.argv:
-        settings.update(X12_BRIDGE_GLAMOR="0",X12_BRIDGE_DRI3="0")
-        print("Bridge control: shared memory",flush=True)
     PPM.unlink(missing_ok=True)
     OUT.unlink(missing_ok=True)
     FIFO.unlink(missing_ok=True)
     os.mkfifo(FIFO)
-    args = ("--input",str(FIFO),"--ppm",str(PPM),"--width",str(W),
-            "--height",str(H),"--heads","2") + gpu
-    if mixed:
-        args += ("--mixed-pair","1920x1080,164999,199983")
-    with SERVER_LOG.open("wb") as stream:
-        proc = cc.spawn_server(ROOT/"build"/"x12-server",SOCK,extra_args=args,stderr=stream)
+    proc = cc.spawn_server(ROOT / "build" / "x12-server", SOCK,
+                           extra_args=("--input", str(FIFO),
+                                       "--ppm", str(PPM),
+                                       "--width", str(W),
+                                       "--height", str(H),
+                                       "--heads", "2"))
     wfd = open_fifo()
     display = free_display()
     xsock = Path(f"/tmp/.X11-unix/X{display}")
@@ -127,11 +94,8 @@ def main():
         bridge = subprocess.Popen(
             [str(BRIDGE), f":{display}", "-ac", "-noreset"],
             stdout=f, stderr=f,
-            env={**settings,"LD_LIBRARY_PATH": os.environ.get("LD_LIBRARY_PATH", ""),
-                 "PATH": "/usr/bin:/bin",
+            env={"PATH": "/usr/bin:/bin",
                  "X12_BRIDGE_SOCKET": str(SOCK),
-                 "X12_BRIDGE_MAX_W": str(max(4096,TOTAL)),
-                 "X12_BRIDGE_FULLSCREEN": "1", "X12_KMS_LAYOUT": "1",
                  "X12_BRIDGE_VRR": "1"})
         deadline = time.monotonic() + 10
         while time.monotonic() < deadline and not xsock.exists():
@@ -149,10 +113,10 @@ def main():
 
         deadline = time.monotonic() + 10
         while time.monotonic() < deadline:
-            if dims() == f"{TOTAL}x{H}":
+            if dims() == f"{2 * W}x{H}":
                 break
             time.sleep(0.2)
-        assert dims() == f"{TOTAL}x{H}", dims()
+        assert dims() == f"{2 * W}x{H}", dims()
 
         # every session monitor rides its own rr output at its origin
         def xrandr_layout():
@@ -162,7 +126,7 @@ def main():
                 f"xrandr failed: {info.stderr.decode(errors='replace')[-400:]}"
             outs = []
             for line in info.stdout.decode(errors="replace").split("\n"):
-                m = re.search(r"^(\S+) connected (?:primary )?(\d+)x(\d+)\+(\d+)\+(\d+)",
+                m = re.search(r"^(\S+) connected (\d+)x(\d+)\+(\d+)\+(\d+)",
                               line)
                 if m:
                     outs.append((m.group(1),
@@ -186,38 +150,18 @@ def main():
             f"rr output names wrong: {layout}"
         assert pos == [(0, 0), (W, 0)], f"rr output origins wrong: {layout}"
 
-        # A stale saved Xfce layout must not blank the second output.
-        subprocess.run(["xrandr", "-display", f":{display}", "--output",
-                        "X12-2", "--off"], capture_output=True, timeout=10)
-        assert xrandr_layout() == layout and dims() == f"{TOTAL}x{H}"
-
-        if mixed:
-            details = subprocess.check_output(["xrandr","-display", f":{display}"],text=True)
-            print(details)
-            assert "connected primary 3440x1440+0+0" in details
-            assert "1920x1080+3440+0" in details
-            assert "165.00" in details and "199.98" in details
-            from tests.present_clocks import check_clocks
-            check_clocks(f":{display}")
-
         # a red root background paints both heads of the server frame,
         # the head boundary clips nothing
         subprocess.run(["xsetroot", "-display", f":{display}",
-                        "-solid", "#ff0000"],
+                        "-solid", "red"],
                        check=True, capture_output=True, timeout=10)
-        deadline = time.monotonic()+10
-        complete = "no complete frame"
-        while True:
-            counts, state = snapshot()
-            if counts is not None:
-                complete = state
-                if min(counts) >= 100:
-                    print(state)
-                    break
-            if time.monotonic() >= deadline or bridge.poll() is not None or proc.poll() is not None:
-                raise AssertionError(f"{state}, last complete: {complete}, "
-                                     f"Xx12={bridge.poll()} X12={proc.poll()}")
-            time.sleep(.2)
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            if head_red(0) >= 100 and head_red(1) >= 100:
+                break
+            time.sleep(0.2)
+        assert head_red(0) >= 100 and head_red(1) >= 100, \
+            f"red root on both heads: head0={head_red(0)} head1={head_red(1)}"
 
         # the vrr wish went out on every bound output
         deadline = time.monotonic() + 5
@@ -233,10 +177,6 @@ def main():
         assert proc.poll() is None, "x12 server died during the multiout e2e"
         print("e2e bridge multiout: PASS, xrandr reads two outputs at "
               "their origins and the canvas root paints both heads")
-    except Exception:
-        for path in (SERVER_LOG, OUT):
-            print(path.name, path.read_text(errors="replace")[-2400:], file=sys.stderr)
-        raise
     finally:
         if bridge:
             bridge.terminate()

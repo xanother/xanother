@@ -99,7 +99,7 @@ def make_dmabuf(node, w, h, fill):
 
 
 def handshake(s):
-    s.request("x12_connection", "hello", 1, idl_major=1, idl_minor=0)
+    s.request("x12_connection", "hello", 1, idl_major=1, idl_minor=0, auth="")
     s.wait_for("welcome")
     for _ in range(5):
         s.wait_for("global")

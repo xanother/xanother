@@ -6,6 +6,8 @@
 # of the server, xterm is the consumer that proves the whole chain
 
 import os
+import shutil
+import shlex
 import subprocess
 import sys
 import time
@@ -68,16 +70,14 @@ def main():
         bridge = subprocess.Popen(
             [str(BRIDGE), f":{display}", "-ac", "-noreset"],
             stdout=f, stderr=f,
-            env={"LD_LIBRARY_PATH": os.environ.get("LD_LIBRARY_PATH", ""),
-                 "X12_BRIDGE_GLAMOR": os.environ.get("X12_BRIDGE_GLAMOR", "0"),
-                 "PATH": "/usr/bin:/bin",
+            env={"PATH": "/usr/bin:/bin",
                  "X12_BRIDGE_SOCKET": str(SOCK),
                  "X12_BRIDGE_WIDTH": "768",
                  "X12_BRIDGE_HEIGHT": "448",
                  # the test polls the window tree with xwininfo to know
                  # when xterm mapped - under the isolation cloak that
                  # poll needs the tool grant
-                 "X12_BRIDGE_GRANTS": "xwininfo"})
+                 "X12_BRIDGE_GRANTS": shutil.which("xwininfo") or ""})
         deadline = time.monotonic() + 10
         while time.monotonic() < deadline and not xsock.exists():
             time.sleep(0.05)
@@ -85,7 +85,7 @@ def main():
 
         xterm = subprocess.Popen(
             ["xterm", "-display", f":{display}", "-e", "sh", "-c",
-             "read line; echo got:$line > " + str(XTYPE_OUT)],
+             "read line; echo got:$line > " + shlex.quote(str(XTYPE_OUT))],
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
         # the window must be mapped before anything is typed, keys

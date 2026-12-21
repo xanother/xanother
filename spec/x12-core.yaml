@@ -60,11 +60,13 @@ interfaces:
     singleton: true
     summary: handshake, clock sync, global error reporting
     requests:
-      - {name: hello, opcode: 0, args: [{name: idl_major, type: uint32}, {name: idl_minor, type: uint32}]}
+      - {name: hello, opcode: 0, args: [{name: idl_major, type: uint32}, {name: idl_minor, type: uint32}, {name: auth, type: string}]}
       - {name: sync, opcode: 1, args: [{name: callback, type: new_id, interface: x12_callback}]}
       - {name: shutdown, opcode: 2, args: []}
       # reattaches the parked session behind token: its objects, scene
-      # presence and serials survive the disconnect and come back
+      # presence and serials survive the disconnect and come back. After
+      # the session event, stale clipboard offers receive finished, and
+      # any bound data device receives the current selection generations.
       - {name: resume, opcode: 3, args: [{name: token, type: uint64}]}
     events:
       # capabilities gate registry.bind: without a matching cap the bind is refused
@@ -141,7 +143,8 @@ interfaces:
       - {name: removed, opcode: 4, args: []}
       # v2: presentation feedback, the implicit timestamp is the scanout
       # moment the display picked the frame up. the token names the commit
-      # that reached the screen, flip means a page flip carried it and the
+      # that reached the screen; feedback goes only to that commit's client.
+      # flip means a page flip carried it and the
       # buffer that left the screen is the one that commit attached, its
       # release event then credits it. copy means the pixels went out
       # immediately
@@ -247,6 +250,9 @@ interfaces:
       - {name: create_net_pool, opcode: 2, args: [{name: size, type: uint32}, {name: id, type: new_id, interface: x12_shm_pool}]}
       - {name: import_dmabuf, opcode: 1, args: [{name: fd, type: fd}, {name: width, type: uint32}, {name: height, type: uint32}, {name: format, type: uint32}, {name: modifier, type: uint64}, {name: stride, type: uint32}, {name: id, type: new_id, interface: x12_buffer}]}
     events:
+      # Optional X12 format PQ10 (0x30315150). Opaque little-endian XR30
+      # bits, BT.2020 RGB ST 2084 full range, 1000 nit mastering ceiling.
+      # Use SHM or CPU-readable linear DMA-BUF, offset zero for DMA-BUF.
       - {name: format, opcode: 0, args: [{name: fourcc, type: uint32}]}
       - {name: modifier, opcode: 1, args: [{name: fourcc, type: uint32}, {name: modifier, type: uint64}]}
 

@@ -114,9 +114,7 @@ def main():
         bridge = subprocess.Popen(
             [str(BRIDGE), f":{display}", "-ac", "-noreset"],
             stdout=f, stderr=f,
-            env={"LD_LIBRARY_PATH": os.environ.get("LD_LIBRARY_PATH", ""),
-                 "X12_BRIDGE_GLAMOR": os.environ.get("X12_BRIDGE_GLAMOR", "0"),
-                 "PATH": "/usr/bin:/bin", "X12_BRIDGE_SOCKET": str(SOCK)})
+            env={"PATH": "/usr/bin:/bin", "X12_BRIDGE_SOCKET": str(SOCK)})
         deadline = time.monotonic() + 10
         while time.monotonic() < deadline and not xsock.exists():
             time.sleep(0.05)

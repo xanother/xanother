@@ -8,6 +8,7 @@
 
 import os
 import sys
+import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -20,10 +21,12 @@ SOCK = ROOT / "build" / "x12-data.sock"
 
 
 def handshake(s):
-    s.request("x12_connection", "hello", 1, idl_major=1, idl_minor=0)
+    s.request("x12_connection", "hello", 1, idl_major=1, idl_minor=0, auth="")
     s.wait_for("welcome")
+    token = s.wait_for("session")["args"]["token"]
     for _ in range(4):
         s.wait_for("global")
+    return token
 
 
 def bind_device(s, idl, dev_id):
@@ -44,6 +47,42 @@ def expect(s, name, obj=None):
     if obj is not None:
         assert ev["object"] == obj, ev
     return ev
+
+def parked_offer_is_reconciled(idl):
+    owner = cc.Session(SOCK, idl)
+    reader = cc.Session(SOCK, idl)
+    handshake(owner)
+    token = handshake(reader)
+    bind_device(owner, idl, 20)
+    bind_device(reader, idl, 30)
+    owner.request("x12_data_device", "create_source", 20, id=21)
+    owner.register("x12_data_source", 21)
+    owner.request("x12_data_source", "offer", 21, mime="text/plain")
+    owner.request("x12_data_device", "set_selection", 20, source=21)
+    expect(owner, "selection")
+    first = expect(reader, "selection")["args"]["generation"]
+    reader.request("x12_data_device", "get_selection", 30, id=11)
+    reader.register("x12_data_offer", 11)
+    expect(reader, "offer", 11)
+    reader.close()
+    time.sleep(0.3)
+    owner.request("x12_data_device", "create_source", 20, id=22)
+    owner.register("x12_data_source", 22)
+    owner.request("x12_data_source", "offer", 22, mime="text/plain")
+    owner.request("x12_data_device", "set_selection", 20, source=22)
+    expect(owner, "cancelled", 21)
+    assert expect(owner, "selection")["args"]["generation"] == first + 1
+    resumed = cc.Session(SOCK, idl)
+    handshake(resumed)
+    resumed.register("x12_data_device", 30)
+    resumed.register("x12_data_offer", 11)
+    resumed.request("x12_connection", "resume", 1, token=token)
+    assert resumed.wait_for("session")["args"]["token"] == token
+    expect(resumed, "finished", 11)
+    assert expect(resumed, "selection", 30)["args"]["generation"] == first + 1
+    expect(resumed, "primary", 30)
+    resumed.close()
+    owner.close()
 
 
 def main():
@@ -184,6 +223,7 @@ def main():
         assert err["args"]["code"] == "bad-value", err
 
         reader.close()
+        parked_offer_is_reconciled(idl)
     finally:
         proc.terminate()
         proc.wait(timeout=5)

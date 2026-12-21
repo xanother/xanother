@@ -25,19 +25,11 @@ libsystemd-dev libegl-dev libgles-dev libdrm-dev libgbm-dev libxkbcommon-dev lib
 libssl-dev zlib1g-dev
 meson ninja-build
 libpixman-1-dev x11proto-dev libxkbfile-dev libxfont-dev libxcvt-dev
-libepoxy-dev libglvnd-dev mesa-common-dev libgl1-mesa-dev libxshmfence-dev xtrans-dev
+libepoxy-dev libglvnd-dev mesa-common-dev libgl1-mesa-dev libxshmfence-dev
 libinput-dev
 ```
 
 `libinput-dev` is optional: a build without it compiles the seat input to a stub and `--evdev` stays the input path.
-
-Arch and derivatives (package names may differ between releases):
-
-```
-base-devel python python-yaml systemd-libs libglvnd mesa libdrm libxkbcommon
-openssl zlib meson ninja pixman xorgproto libxkbfile libxfont2 libxcvt libepoxy
-libxshmfence xtrans libinput libx11 xorg-xkbcomp xorg-xauth xorg-xdpyinfo
-```
 
 Build:
 
@@ -51,39 +43,6 @@ For just the server and the C tests, run `sh tools/build.sh --core-only`.
 Output: `x12-server` (the server), `Xx12` (the bridge for X11 applications), `c_roundtrip`, `c_gpu_contract`, `c_gbm_present` (test utilities).
 
 The bridge is built from the vendored xorg xserver in `third-party/` - this is deliberate, not duplication: that is how X11 applications get a real DIX with nothing substituted. you do not build it separately, but `sh tools/bridge_build.sh` stays around for rebuilding just the bridge.
-
-## Installing the login session
-
-The session installer adds X12 to the login screen. Build first, then install as root:
-
-```
-sh tools/build.sh
-sudo sh tools/install-session.sh           # install
-sudo sh tools/install-session.sh remove    # uninstall
-```
-
-It needs a full build (`x12-server` with KMS and libinput support, `Xx12`, `x12-rescue`, `x12-display-check`) and these programs: `python3 xauth xkbcomp xdpyinfo dbus-run-session loginctl xfce4-session xfwm4 xfce4-panel xfdesktop`. `DESTDIR` is honoured for packaging.
-
-Installed files:
-
-- `/usr/local/libexec/xanother-x12/` - server, bridge and launchers;
-- `/usr/share/wayland-sessions/` - `X12 (Xfce, GPU)` and `X12 (Xfce, Compatible)` (software cursor, CPU composition). The directory is where login managers look for sessions that bring their own display server; X12 is not Wayland;
-- `/usr/local/share/applications/` - window mode, run and restore launchers.
-
-The installer never stops or reconfigures the display manager.
-
-### Setup scripts
-
-One command that checks dependencies, builds, runs the tests and installs:
-
-```
-sh tools/setup-dm.sh           # run as your regular user: GDM, SDDM, Plasma Login Manager, LightDM, greetd, ly
-sh tools/setup-dm.sh sddm      # name it if detection fails
-```
-
-greetd needs a greeter that lists `/usr/share/wayland-sessions` (tuigreet does by default). LXDM, XDM and SLiM are not supported. Without a display manager use `sh tools/x12start -kms` from a tty.
-
-The login session refuses to run as root: log in as a regular user. If it fails, run `/usr/local/libexec/xanother-x12/x12-session --last-log`.
 
 ## Source and tests
 
@@ -105,6 +64,8 @@ sh tools/x12start fvwm3
 
 `x12start` starts the server and the bridge and hands the display to a session, just like xorg hands it to `~/.xinitrc`. with no command it runs `~/.x12initrc`, falling back to `~/.xinitrc`; with no config at all it writes a starter one with recipes for fvwm, i3 and plasma. the session is a plain shell script: helpers go to the background with `&`, the window manager comes last with `exec` and ends the session when it exits.
 
+When started from a Wayland desktop, `x12start` points GTK and Qt applications at the X12 X11 bridge instead of the parent Wayland display. Wayland-only applications can use the nested Weston launcher described below.
+
 ```
 sh tools/x12start                     # the session from ~/.x12initrc
 sh tools/x12start -s 1600x900 i3      # bigger canvas
@@ -112,13 +73,15 @@ sh tools/x12start -kms fvwm3          # output to real drm
 sh tools/x12start -ppm frame.ppm      # keep the frame on disk
 ```
 
-Options: `-d` display for the bridge, `-s` canvas size, `-sock` listen address, `-ppm`, `-kms`, `-gpu` / `-no-gpu`, `-grants` (comma-separated process names the isolation lets see the window tree). with neither `-ppm` nor `-kms` the picture goes to the real drm screen when there is one and falls back to a ppm file when there is not - the path is printed at startup. the drm screen needs a free card, so stop the login manager and run from a tty, exactly like startx. the x keyboard compiler (`x11-xkb-utils` on deb, `xorg-xkbcomp` on arch) is needed to build the keymap.
+Options: `-d` display for the bridge, `-s` canvas size, `-sock` listen address, `-ppm`, `-kms`, `-gpu` / `-no-gpu`, `-grants` (comma-separated executables, bare names resolved through PATH by the launchers, whose owners the isolation lets see the window tree; a claimed process name is never trusted). with neither `-ppm` nor `-kms` the picture goes to the real drm screen when there is one and falls back to a ppm file when there is not - the path is printed at startup. the drm screen needs a free card, so stop the login manager and run from a tty, exactly like startx. the x keyboard compiler (`x11-xkb-utils` on deb, `xorg-xkbcomp` on arch) is needed to build the keymap.
 
 The launcher requests GL when a render node exists. The server first checks driver-selected modifiers against active KMS planes, then tries a linear GBM pair. If that fails, it reads the GL canvas back into CPU memory. Use `-no-gpu` for CPU composition. The log shows the selected path.
 
-Every GPU session heals itself instead of staying black. A bridge pump that makes no progress for 8 seconds retires the zero-copy dmabuf swapchain and walks back to the shared-memory pump; a GBM flip the kernel never confirms for 10 seconds retires the atomic present and the session finishes frames through the GL readback into the dumb-buffer chains; a commit fence that never signals is dropped after the same grace window. Each verdict names itself in the log (`Xx12: ... walks back to the cpu pump`, `kms: gbm flip never landed in 10 s`, `commit fence never signaled`), so `x12-session --last-log` always says which hardware path refused to work.
-
 desktop shells (xfce, kde, gnome, mate, lxqt panels and daemons) come granted by default - they read the ewmh properties off the root window and starve without them; a full desktop session starts like `sh tools/x12start -kms dbus-run-session -- xfce4-session`.
+
+XFCE display settings use the bridge's RandR outputs. NVIDIA Settings depends on NVIDIA's NV-CONTROL X extension, which Xx12 does not implement, so it cannot configure the NVIDIA driver through this bridge. GPU rendering and KMS output are separate from that utility; check the X12 session log for the actual rendering path.
+
+For a Wayland-only application, install Weston and run `tools/x12-wayland application` from an X12 session (or `/usr/local/libexec/xanother-x12/x12-wayland application` after installation). This starts a nested Weston desktop in one X11 window, using software rendering. Applications are contained in that window; integration with the X12 desktop and hardware acceleration are not provided by this launcher.
 
 The long form, piece by piece - server first. The first argument is the address, in three forms:
 
@@ -130,11 +93,40 @@ The long form, piece by piece - server first. The first argument is the address,
 ./build/x12-server /tmp/x12.sock --width 1280 --height 720 --ppm frame.ppm
 ```
 
-Flags: `--ppm PATH` (headless mode, the server writes the frame after every draw), `--width` / `--height`, `--heads N` (multiple heads), `--gpu` and `--gpu-node /dev/dri/renderD128` (GL canvas), `--kms` (output to real DRM), `--kms-node /dev/dri/cardN` (a specific primary node, the escape hatch for multi gpu boxes), `--hdr` (arm static HDR output metadata on every head that exposes the property), `--no-fps-stats` (silence the frame pacing report), `--input FIFO` (input as lines: `motion X Y`, `button N press|release`, `key K press|release`), `--evdev NODE` (multiple allowed), `--libinput` / `--no-libinput` (the udev seat input, on by default on a build that had libinput).
+Flags: `--ppm PATH` (headless mode, the server writes the frame after every draw), `--width` / `--height`, `--heads N` (multiple heads), `--gpu` and `--gpu-node /dev/dri/renderD128` (GL canvas), `--kms` (output to real DRM), `--kms-node /dev/dri/cardN` (a specific primary node, the escape hatch for multi gpu boxes), `--hdr` (request HDR10 on compatible KMS heads), `--no-fps-stats` (silence the frame pacing report), `--input FIFO` (input as lines: `motion X Y`, `button N press|release`, `key K press|release`), `--evdev NODE` (multiple allowed), `--libinput` / `--no-libinput` (the udev seat input, on by default on a build that had libinput).
 
 TLS: the server needs `X12_TLS_CERT` and `X12_TLS_KEY`; the client verifies the certificate against `X12_TLS_CA` or turns verification off with `X12_TLS_INSECURE=1`. how long a disconnected session stays alive is `X12_SESSION_TTL_MS` (30 seconds by default).
 
+Network listeners also require `X12_AUTH_TOKEN` on both server and client. Use a unique token generated from a cryptographically secure random source, for example `openssl rand -hex 32`; the minimum-length check does not establish that a token is unpredictable. Plain TCP requires `X12_ALLOW_PLAIN_TCP=1` and sends the token in cleartext, so use TLS for untrusted networks.
+
 NVIDIA requires DRM KMS and a compatible GBM backend. The KMS backend prefers a card with a connected monitor and asks libdrm for its render node. Override these choices with `X12_KMS_NODE` and `X12_GPU_NODE` in the launcher. A named device is tried via GBM and then EGL device enumeration. A failure falls back to CPU composition. Hardware support requires testing with your driver and display.
+
+### HDR10 and latency experiments
+
+To opt into bounded local polling use `X12_POLL_US=15 sh tools/x12start -kms i3`.
+The server polls for up to 1–50 microseconds after input from local clients on a multi-CPU affinity mask. Default off. This can trade CPU time and power for lower tail latency. Single-CPU affinity disables it.
+
+Use `sh tools/x12start -zink -kms i3` for the Mesa GLES-over-Vulkan path. Check GL_RENDERER for Zink and the intended device. This requires Mesa Zink and a Vulkan ICD. The launcher applies the override to the server only. A native Vulkan WSI is outside this implementation.
+
+Use `sh tools/x12start -hdr i3` or `x12-server /path/to/socket --kms --hdr` for experimental HDR10. The server requires CTA EDID with BT.2020 RGB, PQ and Static Metadata Type 1, an atomic KMS plane accepting XR30, Colorspace, max bpc and HDR_OUTPUT_METADATA. It tests a combined commit before switching. Check the log for XR30. A 10 bpc request does not verify physical link depth. Validate the monitor OSD and a PQ ramp on the target device.
+
+The SDR desktop is treated as sRGB. It is converted through linear RGB to BT.2020 and PQ with 203 nit white. HDR output uses CPU conversion and disables direct SDR scanout, GBM presentation and hardware cursors while any HDR head is active. This can limit throughput. There is no ICC calibration or per-display peak mapping.
+
+A native X12 client can use the advertised private format PQ10 (0x30315150), full-range ST 2084 BT.2020, XR30 bit layout, 1000 nit ceiling. Use SHM or linear CPU-readable DMA-BUF. Native precision requires a single unscaled, untransformed full-screen surface on a single HDR output with no software cursor or PPM dump. Frames are copied into the XR30 scanout buffer. Mixed scenes including cursors, scaled windows and SDR outputs use the SDR tone-mapping fallback. HDR metadata is static. Ordinary X11 windows remain SDR.
+
+### Reproducing the measurements
+
+Build each source tree with `sh tools/build.sh --core-only`. From the updated root run
+
+```
+X12_POLL_US=15 python3 tools/bench_latency.py ../original/build/x12-server build/x12-server
+sh tools/bench_zink.sh ../original
+```
+
+The latency script alternates old and new binaries and writes latency.csv in nanoseconds. Each affinity mode uses ten rounds of 500 warmup and 5000 timed sync requests per binary. The renderer test writes zink.csv in milliseconds, six rounds of 10 warmup and 50 timed draws per version. It measures cached 1280×720 XRGB replacement through glFinish, excluding initial upload, scanout and the final correctness readback. For a software reference set LIBGL_ALWAYS_SOFTWARE=1 with the Lavapipe ICD. Confirm the renderer in stderr.
+
+
+If the DRM driver never reports a pending flip, X12 logs the stall and keeps the buffer reserved; it does not guess that scanout has finished. The affected output can remain stalled until the seat is paused and resumed or the session is restarted.
 
 The bridge connects to the server as an ordinary client:
 
@@ -145,61 +137,10 @@ DISPLAY=:90 fvwm
 
 Bridge environment: `X12_BRIDGE_WIDTH` / `X12_BRIDGE_HEIGHT` (canvas size), `X12_BRIDGE_FULLSCREEN`, `X12_BRIDGE_GLAMOR` (GL acceleration), `X12_BRIDGE_GRANTS` (comma-separated process names the isolation lets see the window tree - `xwininfo`, `xrandr`, the desktop shell processes and so on; the window manager itself is found on its own through SubstructureRedirect and never needs a grant).
 
-## Running applications
-
-Because of window isolation an application launched with plain `DISPLAY=:90` sees only itself. Everyday apps go through the launcher, which hands out an app-specific authority file (an MIT cookie) - all processes that inherit it (browser, gpu and renderer processes of electron/chromium, flatpak sandboxes, children) count as one application and see each other's windows:
-
-```
-sh tools/x12-app firefox
-sh tools/x12-app --compat electron-app   # without gpu composition
-sh tools/x12-app --software some-app     # --disable-gpu for chromium-family
-sh tools/x12-app --flatpak org.mozilla.firefox
-```
-
-Flatpak note: always run with the X11 socket and with wayland disabled, otherwise the app picks the wayland backend and bypasses the bridge:
-
-```
-flatpak run --socket=x11 --nosocket=wayland --share=ipc --env=GDK_BACKEND=x11 <pkg>
-```
-
-chromium-family flags when something misbehaves: `--ozone-platform=x11`, and if that is not enough `--disable-gpu-compositing --disable-zero-copy --disable-gpu-rasterization`.
-
-screen sharing / streaming (obs): the capture tool needs to read the root window, which isolation denies. start it from inside the X12 session through the launcher - it picks up the capture authority (`capture.auth`) automatically:
-
-```
-sh tools/x12-app obs
-```
-
-an electron app that itself shares the screen (screenshot pickers, discord, zoom) gets a share authority with `--screen-share`.
-
-diagnostics: `sh tools/check-apps.sh` checks the environment; session logs live in `~/.local/state/x12/` - the `authority=<name>.auth` line in an application log means the app group was issued, `authority=Xauthority` means it was not; the kms/bridge log names processes denied the root event mask (`X12: root event mask denied for ...`).
-
-## Hardening and performance notes
-
-Security defaults, no configuration needed:
-
-- The unix socket verifies the peer credential: a client whose uid is
-  neither the server owner nor root is refused with a log line.
-- Over `tcp:`/`tls:` the greeting grants output-info only; the seat
-  (keyboard and pointer) rides with `X12_NET_SEAT=1`.
-- Session resume tokens come from the kernel entropy pool. Without it
-  sessions are not parked at all instead of parking under a guessable
-  token.
-- The TLS handshake runs under one absolute 10 second deadline.
-
-Performance behaviour worth knowing:
-
-- KMS sessions present each monitor separately: a 60 Hz and a 144 Hz
-  screen flip on their own vblank, a monitor mid flip never paces the
-  others. `xrandr` lists and switches modes per output through the
-  display control channel.
-- The bridge pool starts at the session geometry rounded up and grows
-  with the mode instead of holding the worst-case mapping.
-- Electron apps launched plainly (`sh tools/x12-app code`) get one
-  automatic retry with the compat flags when the gpu mode dies within
-  the first seconds, so the usual launch command is enough.
-
+## License
 
 MIT. Copyright (c) lezginskiy [xanother-x12@proton.me](mailto:xanother-x12@proton.me).
 
+## Local bug audit
 
+[Audit and verified fixes from 20 December 2026](BUG_AUDIT_2026-12-20.md).

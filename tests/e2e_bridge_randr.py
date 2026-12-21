@@ -7,6 +7,7 @@
 # and a manual mode set from a client is accepted
 
 import os
+import shutil
 import subprocess
 import sys
 import time
@@ -82,7 +83,7 @@ def main():
                  "PATH": "/usr/bin:/bin", "X12_BRIDGE_SOCKET": str(SOCK),
                  # the manual mode set grabs the server, that is a
                  # manager move - the tool grant covers it
-                 "X12_BRIDGE_GRANTS": "xrandr"})
+                 "X12_BRIDGE_GRANTS": shutil.which("xrandr") or ""})
         deadline = time.monotonic() + 10
         while time.monotonic() < deadline and not xsock.exists():
             time.sleep(0.05)

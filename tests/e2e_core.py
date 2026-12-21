@@ -6,6 +6,9 @@
 # loud disconnect rules. asserts cover every party 3 checklist line
 
 import sys
+import struct
+import subprocess
+import tempfile
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -22,7 +25,7 @@ CAP_SEAT, CAP_OUTPUT_INFO, CAP_SCREENCOPY = 1, 2, 3
 
 
 def handshake(s):
-    s.request("x12_connection", "hello", 1, idl_major=1, idl_minor=0)
+    s.request("x12_connection", "hello", 1, idl_major=1, idl_minor=0, auth="")
     welcome = s.wait_for("welcome")
     assert set(welcome["args"]["caps"]) == {CAP_SEAT, CAP_OUTPUT_INFO}, welcome
     assert welcome["args"]["server_version"] == 1, welcome
@@ -42,8 +45,24 @@ def handshake(s):
 
 def main():
     idl = load_idl(ROOT / "spec" / "x12-core.yaml")
+    with tempfile.TemporaryDirectory(prefix="x12-socket-test-") as temp:
+        existing = Path(temp) / "socket"
+        existing.write_text("keep this file")
+        refused = subprocess.run([str(ROOT / "build" / "x12-server"), str(existing)],
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                 timeout=5)
+        assert refused.returncode != 0 and existing.read_text() == "keep this file"
     proc = cc.spawn_server(ROOT / "build" / "x12-server", SOCK)
     try:
+        refused = subprocess.run([str(ROOT / "build" / "x12-server"), str(SOCK)],
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                 timeout=5)
+        assert refused.returncode != 0 and SOCK.exists()
+        # the unix socket is owner-only from bind time, whatever the
+        # umask of the shell that started the server was
+        assert SOCK.stat().st_mode & 0o777 == 0o600, \
+            oct(SOCK.stat().st_mode & 0o777)
+
         # handshake: welcome carries the caps, registry announces globals
         s = cc.Session(SOCK, idl)
         welcome = handshake(s)
@@ -71,14 +90,14 @@ def main():
 
         # a capability the client holds binds fine
         s.request("x12_registry", "bind", 2,
-                  name="x12_seat", version=2, id=30, instance=0)
+                  name="x12_seat", version=3, id=30, instance=0)
         s.register("x12_seat", 30)
         for out in s.drain():
             assert out["name"] != "error", out
 
         # one id per life, the second alloc is refused loudly
         s.request("x12_registry", "bind", 2,
-                  name="x12_seat", version=2, id=30, instance=0)
+                  name="x12_seat", version=3, id=30, instance=0)
         err = s.wait_for("error")
         assert err["args"]["code"] == "invalid-id", err
 
@@ -94,6 +113,24 @@ def main():
 
         # object table limit: every client id slot is one life, ids out of
         # range never allocate. a fresh session keeps the table clean
+        s.close()
+
+        # Invalid opcodes are bounded per connection, and a valid request
+        # resets the consecutive-error counter.
+        s = cc.Session(SOCK, idl)
+        handshake(s)
+        bad_opcode = struct.pack("<IIHH", 12, 1, 0xffff, 0)
+        for _ in range(31):
+            s.send_raw(bad_opcode)
+            assert s.wait_for("error")["args"]["code"] == "bad-value"
+        s.request("x12_connection", "sync", 1, callback=5)
+        s.register("x12_callback", 5)
+        s.wait_for("done")
+        for _ in range(31):
+            s.send_raw(bad_opcode)
+            assert s.wait_for("error")["args"]["code"] == "bad-value"
+        s.send_raw(bad_opcode)
+        assert s.closed_by_server(), "server did not stop an opcode flood"
         s.close()
         s = cc.Session(SOCK, idl)
         handshake(s)

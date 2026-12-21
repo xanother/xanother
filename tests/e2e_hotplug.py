@@ -143,7 +143,7 @@ def bind(s, name, version, id, instance=0):
 
 
 def handshake(s):
-    s.request("x12_connection", "hello", 1, idl_major=1, idl_minor=0)
+    s.request("x12_connection", "hello", 1, idl_major=1, idl_minor=0, auth="")
     s.wait_for("welcome")
     return [s.wait_for("global") for _ in range(5)]
 

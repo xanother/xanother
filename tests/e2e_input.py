@@ -33,7 +33,7 @@ MAGENTA = (255, 0, 255)
 
 
 def handshake(s):
-    s.request("x12_connection", "hello", 1, idl_major=1, idl_minor=0)
+    s.request("x12_connection", "hello", 1, idl_major=1, idl_minor=0, auth="")
     s.wait_for("welcome")
     for _ in range(4):
         s.wait_for("global")
@@ -224,9 +224,17 @@ def main():
         assert ev["args"]["keys"] == [], ev
         mods = expect(s, "modifiers", 15)
         assert mods["args"]["mods_depressed"] == 0, mods
+        # A drag remains with its original surface outside every window.
+        send("motion 90 90")
+        ev = expect(s, "motion", 14)
+        assert ev["args"]["surface"] == 25, ev
         send("button 1 release")
         ev = expect(s, "button", 14)
         assert ev["args"]["state"] == "released", ev
+        expect(s, "leave", 14)
+        send("motion 40 40")
+        expect(s, "enter", 14)
+        expect(s, "motion", 14)
 
         def check_raise(frame):
             w, h, body = frame
@@ -268,6 +276,8 @@ def main():
         assert ev["args"]["x"] == 12 * 256 and ev["args"]["y"] == 16 * 256, ev
         send("button 1 press")  # outside the popup, inside the parent
         expect(s, "dismiss", 6)
+        ev = expect(s, "enter", 14)
+        assert ev["args"]["surface"] == 25, ev
         expect(s, "button", 14)
         send("button 1 release")
         expect(s, "button", 14)
@@ -284,13 +294,8 @@ def main():
         assert mods["args"]["mods_depressed"] == 0, mods
 
         # phase 5: a wheel notch is one axis event and an immediate
-        # frame, the frame delimits the scroll group. the hover the
-        # popup dismissal cleared rides the same pointer event: the
-        # enter lands first, the axis follows it
+        # frame, the frame delimits the scroll group
         send("axis vertical 512")
-        ev = expect(s, "enter", 14)
-        assert ev["args"]["surface"] == 25, ev
-        assert ev["args"]["x"] == 16 * 256 and ev["args"]["y"] == 16 * 256, ev
         ev = expect(s, "axis", 14)
         assert ev["args"] == {"axis": "vertical-scroll", "value": 512}, ev
         expect(s, "frame", 14)
@@ -304,8 +309,6 @@ def main():
         s.request("x12_pointer", "set_cursor", 14, serial=0, surface=28,
                   hotspot_x=2, hotspot_y=3)
         send("motion 40 40")
-        # the hover re-enter already rode the phase 5 axis beat, the
-        # grab release cleared it and the next pointer event restored it
         expect(s, "motion", 14)
 
         def check_sprite(frame):

@@ -28,7 +28,7 @@ SLOT = 32 * 32 * 4
 
 
 def handshake(s):
-    s.request("x12_connection", "hello", 1, idl_major=1, idl_minor=0)
+    s.request("x12_connection", "hello", 1, idl_major=1, idl_minor=0, auth="")
     s.wait_for("welcome")
     for _ in range(4):
         s.wait_for("global")
@@ -206,6 +206,18 @@ def main():
                         return False
             return True
         wait_pixels(check_scale, "nearest neighbour scale")
+
+        # Odd buffer sizes must use the same logical rounding as window/input geometry.
+        odd_pixels = b"".join(struct.pack("<I", pattern(x, y))
+                              for y in range(3) for x in range(3))
+        put(26, 2, XR24, 3, 3, odd_pixels)
+        commit(30, 26)
+
+        def check_odd_scale(frame):
+            w, h, body = frame
+            return all(px(body, w, x, y) == rgb(pattern(x * 2, y * 2))
+                       for y in range(2) for x in range(2))
+        wait_pixels(check_odd_scale, "odd buffer scale keeps the last row and column")
 
         # phase 4: damage driven staleness, the second commit damages only
         # the top half so the bottom half keeps the old pixels

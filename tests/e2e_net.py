@@ -73,14 +73,11 @@ def dial(addr, idl, tls=False, insecure=False, ca=None):
     return cc.Session(addr, idl, sock=raw)
 
 
-def handshake(s, caps=None):
-    # over the network the seat rides only with X12_NET_SEAT=1, the
-    # default greeting carries output-info alone; the unix tests keep
-    # the full set and pass caps explicitly where they care
-    s.request("x12_connection", "hello", 1, idl_major=1, idl_minor=0)
+def handshake(s):
+    s.request("x12_connection", "hello", 1, idl_major=1, idl_minor=0,
+              auth=os.environ.get("X12_AUTH_TOKEN", ""))
     welcome = s.wait_for("welcome")
-    want = {CAP_SEAT, CAP_OUTPUT_INFO} if caps is None else set(caps)
-    assert set(welcome["args"]["caps"]) == want, welcome
+    assert set(welcome["args"]["caps"]) == {CAP_SEAT, CAP_OUTPUT_INFO}, welcome
     globals_seen = {}
     for _ in range(5):
         g = s.wait_for("global")
@@ -89,13 +86,18 @@ def handshake(s, caps=None):
     return welcome
 
 
-def seat_refusal(s):
-    # without the opt-in env a network bind of the seat refuses loudly:
-    # a remote peer must not take the keyboard and the pointer
-    s.request("x12_registry", "bind", 2,
-              name="x12_seat", version=1, id=40, instance=0)
-    err = s.wait_for("error")
-    assert err["args"]["code"] == "no-capability", err
+def wrong_token_rejected(idl, addr):
+    # a network client without the server token gets an error and a
+    # dropped connection, never a welcome with capabilities
+    s = dial(addr, idl)
+    try:
+        s.request("x12_connection", "hello", 1, idl_major=1, idl_minor=0,
+                  auth="wrong-token-wrong-token")
+        err = s.wait_for("error")
+        assert err["args"]["code"] == "bad-value", err
+        assert s.closed_by_server(), "unauthenticated client was not dropped"
+    finally:
+        s.close()
 
 
 def session_dance(s):
@@ -130,7 +132,7 @@ def slow_client_kill(idl, addr):
     port = int(addr.rsplit(":", 1)[1])
     raw = socket.create_connection(("127.0.0.1", port), timeout=5)
     s = cc.Session(addr, idl, sock=raw)
-    handshake(s, caps={CAP_OUTPUT_INFO})
+    handshake(s)
     batch = b""
     frames = 0
     killed = False
@@ -189,7 +191,7 @@ def remote_buffer_render(idl, addr):
     proc, err = spawn(addr, extra_args=["--ppm", str(ppm)], size=(w, h))
     try:
         s = dial(addr, idl)
-        handshake(s, caps={CAP_OUTPUT_INFO})
+        handshake(s)
         s.request("x12_registry", "bind", 2,
                   name="x12_compositor", version=2, id=10, instance=0)
         s.register("x12_compositor", 10)
@@ -266,30 +268,23 @@ def remote_buffer_render(idl, addr):
 def main():
     idl = load_idl(ROOT / "spec" / "x12-core.yaml")
 
-    # plain tcp: the full dance, the seat stays behind the opt-in env
+    # network listeners require a shared token, plain tcp additionally
+    # an explicit opt-in; the spawned servers inherit both
+    os.environ.setdefault("X12_AUTH_TOKEN", "x12-test-token-0123456789")
+    os.environ.setdefault("X12_ALLOW_PLAIN_TCP", "1")
+
+    # plain tcp: the full dance
     port = free_port()
     proc, err = spawn(f"tcp:127.0.0.1:{port}")
     try:
         s = dial(f"tcp:127.0.0.1:{port}", idl)
-        handshake(s, caps={CAP_OUTPUT_INFO})
-        seat_refusal(s)
+        handshake(s)
         session_dance(s)
         fd_refusal(s)
+        wrong_token_rejected(idl, f"tcp:127.0.0.1:{port}")
         big_frame_roundtrip(s)
         s.close()
         slow_client_kill(idl, f"tcp:127.0.0.1:{port}")
-    finally:
-        proc.terminate()
-        proc.wait(timeout=5)
-        err.close()
-
-    # the explicit opt-in hands the seat out over the network again
-    port = free_port()
-    proc, err = spawn(f"tcp:127.0.0.1:{port}", extra_env={"X12_NET_SEAT": "1"})
-    try:
-        s = dial(f"tcp:127.0.0.1:{port}", idl)
-        handshake(s, caps={CAP_SEAT, CAP_OUTPUT_INFO})
-        s.close()
     finally:
         proc.terminate()
         proc.wait(timeout=5)
@@ -309,14 +304,19 @@ def main():
     proc, err = spawn(f"tls:127.0.0.1:{port}",
                       {"X12_TLS_CERT": str(cert), "X12_TLS_KEY": str(key)})
     try:
+        # A peer that opens TCP and never sends a TLS hello must not block
+        # other clients from completing their own handshakes.
+        stalled = socket.create_connection(("127.0.0.1", port), timeout=2)
+        time.sleep(0.1)
         s = dial(f"tls:127.0.0.1:{port}", idl, tls=True, ca=str(cert))
-        handshake(s, caps={CAP_OUTPUT_INFO})
+        handshake(s)
         session_dance(s)
         fd_refusal(s)
         s.close()
+        stalled.close()
 
         s = dial(f"tls:127.0.0.1:{port}", idl, tls=True, insecure=True)
-        handshake(s, caps={CAP_OUTPUT_INFO})
+        handshake(s)
         s.close()
     finally:
         proc.terminate()
@@ -327,7 +327,6 @@ def main():
     remote_buffer_render(idl, f"tcp:127.0.0.1:{free_port()}")
 
     print("e2e net: PASS, tcp and tls carry the same session, "
-          "the seat stays behind X12_NET_SEAT over the network, "
           "fd passing refuses cleanly on the network transports, "
           "uploaded pixels reach the framebuffer")
 
