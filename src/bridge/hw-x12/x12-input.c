@@ -80,10 +80,8 @@ x12_bridge_input_relative_motion(int32_t x, int32_t y, double dx, double dy)
 void
 x12_bridge_input_motion(int32_t x, int32_t y)
 {
-    if (x12_pointer_position_known)
-        x12_bridge_input_relative_motion(x, y, (double)x - x12_pointer_x, (double)y - x12_pointer_y);
-    else
-        x12_bridge_input_enter(x, y);
+    // Absolute position changes are not device-relative motion.
+    x12_bridge_input_enter(x, y);
 }
 
 static void
@@ -157,7 +155,7 @@ x12_bridge_input_axis(int32_t kind, int32_t value)
 void
 x12_bridge_input_key(uint32_t code, int pressed)
 {
-    if (!x12_keyboard_dev) {
+    if (!x12_keyboard_dev || code > 247) {
         return;
     }
     // evdev code to dix keycode, the xfree86 convention shift

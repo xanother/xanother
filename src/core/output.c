@@ -20,6 +20,7 @@ void x12_output_set(int slot, const struct x12_output_desc *d) {
         return;
     }
     slots[slot] = *d;
+    slots[slot].name[sizeof slots[slot].name - 1] = '\0';
     slots[slot].live = 1;
 }
 
@@ -52,6 +53,10 @@ int x12_output_count(void) {
 }
 
 int x12_output_bind(struct x12_conn *c, uint32_t id, int slot) {
+    if (!c || id == 0 || slot < 0 || slot >= X12_OUTPUT_SLOTS ||
+        !x12_output_describe(slot, 0)) {
+        return -1;
+    }
     for (size_t i = 0; i < sizeof bindings / sizeof bindings[0]; i++) {
         if (bindings[i].c == c && bindings[i].id == id) {
             return 0;
@@ -161,9 +166,14 @@ static void fan_out(int slot, const char *event, const x12_arg *a, int n_args,
     }
 }
 
-void x12_output_present(int slot, uint64_t token, uint32_t kind, uint64_t ns) {
+void x12_output_present(struct x12_conn *owner, int slot, uint64_t token, uint32_t kind, uint64_t ns) {
     x12_arg a[2] = { { .u64 = token }, { .u64 = kind } };
-    fan_out(slot, "present", a, 2, ns);
+    const x12_iface_desc *out = x12_iface_find("x12_output");
+    for (size_t i = 0; i < sizeof bindings / sizeof bindings[0]; i++) {
+        if (bindings[i].c == owner && owner && !owner->dead && !owner->parked &&
+            bindings[i].slot == slot)
+            x12_conn_event_ts(owner, out, "present", bindings[i].id, a, 2, ns);
+    }
 }
 
 void x12_output_removed(int slot) {

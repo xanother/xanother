@@ -9,10 +9,13 @@
 #include <glob.h>
 #include <limits.h>
 #include <poll.h>
+#include <sched.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <arpa/inet.h>
+#include <netinet/in.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <unistd.h>
@@ -78,7 +81,12 @@ static void sync_outputs(struct x12_conn *conns, size_t n) {
         }
         struct x12_out_info oi;
         struct x12_output_desc d;
-        if (x12_backend->output_info(ev.out, &oi)) {
+        if (!x12_backend->output_info || !x12_backend->output_info(ev.out, &oi)) {
+            // A stale add/change event has no description to announce.
+            // A subsequent removal event owns the actual teardown.
+            continue;
+        }
+        {
             struct x12_output_desc before;
             if (!x12_output_describe(ev.out, &before) || before.w != oi.width ||
                 before.h != oi.height || before.x != oi.x || before.y != oi.y)
@@ -133,21 +141,10 @@ static int output_control_fd(void) {
 }
 
 static int handle_output_control(int fd, struct x12_conn *conns) {
-    struct x12_monitor_request request = {0};
+    struct x12_monitor_request request;
     ssize_t size = recv(fd, &request, sizeof request, MSG_TRUNC | MSG_DONTWAIT);
-    if (size < 0 && (errno == EAGAIN || errno == EWOULDBLOCK ||
-                     errno == EINTR)) {
-        // a spurious wake or a busy server is not a death sentence, the
-        // channel stays and the next request retries
-        return 1;
-    }
-    if (size <= 0) {
-        // zero bytes is a peer hangup, anything else is a real error:
-        // both close the channel for good
-        if (size < 0) perror("x12-server: output control recv");
-        return 0;
-    }
-    struct x12_monitor_reply reply = {.serial = request.serial};
+    if (size <= 0) return 0;
+    struct x12_monitor_reply reply = {0};
     if (size == (ssize_t)sizeof request && request.command == X12_MONITOR_LIST &&
         x12_backend->output_modes) {
         reply.count = x12_backend->output_modes(request.output, reply.modes, X12_MONITOR_MODES);
@@ -158,29 +155,84 @@ static int handle_output_control(int fd, struct x12_conn *conns) {
         if (reply.ok) {
             x12_comp_scanout_pump();
             sync_outputs(conns, X12_MAX_CLIENTS);
-        } else {
-            fprintf(stderr, "x12-server: monitor mode change refused on output %u\n",
-                    request.output);
         }
     }
-    ssize_t sent;
-    do {
-        sent = send(fd, &reply, sizeof reply, MSG_NOSIGNAL | MSG_DONTWAIT);
-    } while (sent < 0 && errno == EINTR);
-    if (sent == (ssize_t)sizeof reply) {
-        return 1;
-    }
-    if (sent < 0 && (errno == EAGAIN || errno == EWOULDBLOCK ||
-                     errno == EINTR)) {
-        // The client can time out and retry with a new serial.
-        return 1;
-    }
-    if (sent < 0) perror("x12-server: output control send");
-    return 0;
+    return send(fd, &reply, sizeof reply, MSG_NOSIGNAL | MSG_DONTWAIT) == (ssize_t)sizeof reply;
 }
 
 // the resume window, tests shrink it through the environment
 static uint64_t session_ttl_ns = X12_SESSION_TTL_NS;
+
+// a network listener only exists behind a shared token: without one
+// any peer that can reach the port gets a full session. plain tcp
+// additionally needs an explicit opt-in, the token rides it in the
+// clear and only loopback or a trusted lan should ever accept that
+static int network_listen_allowed(const struct x12_net_addr *addr)
+{
+    const char *token = getenv("X12_AUTH_TOKEN");
+    if (!token || strlen(token) < 16) {
+        fprintf(stderr,
+                "x12-server: network listen needs X12_AUTH_TOKEN "
+                "(at least 16 characters)\n");
+        return 0;
+    }
+    if (addr->kind == X12_NET_TCP) {
+        const char *plain = getenv("X12_ALLOW_PLAIN_TCP");
+        if (!plain || !*plain || !strcmp(plain, "0")) {
+            fprintf(stderr,
+                    "x12-server: plain tcp refused, set X12_ALLOW_PLAIN_TCP=1 "
+                    "for loopback or a trusted lan, tls: otherwise\n");
+            return 0;
+        }
+        fprintf(stderr,
+                "x12-server: warning: plain tcp, the auth token and "
+                "the session travel unencrypted\n");
+    }
+    return 1;
+}
+
+// unix sockets authenticate by peer uid: only clients of the user
+// that runs the server may open a session, everybody else is refused
+// before the transport even wraps
+static int unix_peer_uid_ok(int fd)
+{
+    struct ucred cred;
+    socklen_t len = sizeof cred;
+    if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &cred, &len) != 0) {
+        return 0;
+    }
+    return cred.uid == getuid();
+}
+
+// the resume binding identity of a fresh connection: the peer ip on
+// network transports, the uid on unix sockets
+static void peer_identity(const struct x12_net_addr *addr, int fd,
+                          char *buf, size_t cap)
+{
+    buf[0] = 0;
+    if (addr->kind == X12_NET_UNIX) {
+        struct ucred cred;
+        socklen_t len = sizeof cred;
+        if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &cred, &len) == 0) {
+            snprintf(buf, cap, "unix:%u", (unsigned)cred.uid);
+        }
+        return;
+    }
+    struct sockaddr_storage ss;
+    socklen_t len = sizeof ss;
+    if (getpeername(fd, (struct sockaddr *)&ss, &len) != 0) {
+        return;
+    }
+    const void *src = NULL;
+    if (ss.ss_family == AF_INET) {
+        src = &((struct sockaddr_in *)&ss)->sin_addr;
+    } else if (ss.ss_family == AF_INET6) {
+        src = &((struct sockaddr_in6 *)&ss)->sin6_addr;
+    }
+    if (src) {
+        inet_ntop(ss.ss_family, src, buf, (socklen_t)cap);
+    }
+}
 
 int main(int argc, char **argv) {
     const char *sock_path = argc > 1 ? argv[1] : "/tmp/x12.sock";
@@ -234,6 +286,9 @@ int main(int argc, char **argv) {
     void *tls_ctx = NULL;
     if (x12_net_parse(sock_path, &addr) != 0) {
         fprintf(stderr, "x12-server: bad listen address %s\n", sock_path);
+        return 1;
+    }
+    if (addr.kind != X12_NET_UNIX && !network_listen_allowed(&addr)) {
         return 1;
     }
     int srv = x12_net_listen(&addr, &tls_ctx);
@@ -396,8 +451,8 @@ int main(int argc, char **argv) {
             session_ttl_ns = (uint64_t)atoi(ttl) * 1000000ull;
         }
     }
-    // static, not stack: the connection array carries a full object
-    // table per client, a few hundred kilobytes belong in bss
+    // Keep connection buffers and the full object tables in BSS rather
+    // than putting the multi-client allocation on the stack.
     static struct x12_conn conns[X12_MAX_CLIENTS];
     for (size_t i = 0; i < X12_MAX_CLIENTS; i++) {
         conns[i].fd = -1;
@@ -410,6 +465,18 @@ int main(int argc, char **argv) {
         close(ready_fd);
     }
 
+    // Optional bounded poll for bursts of local interactive requests.
+    // Avoid stealing the client's timeslice on a single allowed CPU.
+    uint64_t spin_ns = 0;
+    int recent_input = 0;
+    const char *spin = getenv("X12_POLL_US");
+    cpu_set_t allowed;
+    if (spin && addr.kind == X12_NET_UNIX &&
+        !sched_getaffinity(0, sizeof allowed, &allowed) && CPU_COUNT(&allowed)>1) {
+        char *end;
+        long us = strtol(spin, &end, 10);
+        if (!*end && us > 0 && us <= 50) spin_ns = (uint64_t)us * 1000;
+    }
     int control_fd = output_control_fd();
     while (running) {
         struct pollfd pfd[2 + X12_MAX_CLIENTS + X12_EVDEV_MAX + 4];
@@ -422,8 +489,8 @@ int main(int argc, char **argv) {
                 continue;
             }
             pfd[n].fd = conns[i].fd;
-            pfd[n].events = POLLIN;
-            if (conns[i].out_len > 0) {
+            pfd[n].events = conns[i].tls_handshaking ? conns[i].tls_wait_events : POLLIN;
+            if (!conns[i].tls_handshaking && conns[i].out_len > 0) {
                 pfd[n].events |= POLLOUT;
             }
             slot_of[n] = i;
@@ -447,7 +514,15 @@ int main(int argc, char **argv) {
         nfds_t control_index = n;
         if (control_fd >= 0)
             pfd[n++] = (struct pollfd){.fd = control_fd, .events = POLLIN};
-        int rc = poll(pfd, n, delay ? delay : (wait_fd >= 0 ? 8 : 250));
+        int rc = 0;
+        if (recent_input && spin_ns && n_clients > 1 && !delay && wait_fd < 0) {
+            uint64_t until = x12_now_ns() + spin_ns;
+            do {
+                rc = poll(pfd, n, 0);
+            } while (!rc && x12_now_ns() < until);
+        }
+        recent_input = 0;
+        if (!rc) rc = poll(pfd, n, delay ? delay : (wait_fd >= 0 ? 8 : 250));
         if (rc < 0) {
             if (errno == EINTR) {
                 continue;
@@ -461,24 +536,6 @@ int main(int argc, char **argv) {
 
         if (pfd[0].revents & POLLIN) {
             int fd = accept(srv, 0, 0);
-            if (fd >= 0 && addr.kind == X12_NET_UNIX) {
-                // a local socket inherits the socket file permissions
-                // only, any local user could otherwise connect and read
-                // the whole input and clipboard stream. the kernel peer
-                // credential is the truth, not the file mode
-                struct ucred cred;
-                socklen_t clen = sizeof cred;
-                uid_t uid = -1;
-                if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &cred, &clen) == 0) {
-                    uid = cred.uid;
-                }
-                if (uid != geteuid() && uid != 0) {
-                    fprintf(stderr, "x12-server: connection refused, uid %d is not the server owner\n",
-                            uid);
-                    close(fd);
-                    fd = -1;
-                }
-            }
             if (fd >= 0) {
                 size_t i;
                 for (i = 0; i < X12_MAX_CLIENTS; i++) {
@@ -490,6 +547,14 @@ int main(int argc, char **argv) {
                     // the limit is loud, the extra peer just never joins
                     fprintf(stderr, "x12-server: refusing client, connection limit\n");
                     close(fd);
+                } else if (addr.kind == X12_NET_UNIX &&
+                           !unix_peer_uid_ok(fd)) {
+                    // another local user reached for the socket: the
+                    // file mode should have stopped them, the peer
+                    // credential is the second lock
+                    fprintf(stderr,
+                            "x12-server: refusing unix client, peer uid mismatch\n");
+                    close(fd);
                 } else {
                     void *tls = NULL;
                     if (x12_net_accept(tls_ctx, &addr, fd, &tls) != 0) {
@@ -497,7 +562,15 @@ int main(int argc, char **argv) {
                     } else {
                         x12_conn_init(&conns[i], fd);
                         conns[i].tls = tls;
+                        if (tls) {
+                            conns[i].tls_handshaking = 1;
+                            conns[i].tls_wait_events = POLLIN;
+                            conns[i].tls_deadline = x12_now_ns() + 10000000000ull;
+                        }
                         conns[i].net = addr.kind != X12_NET_UNIX;
+                        conns[i].authed = addr.kind == X12_NET_UNIX;
+                        peer_identity(&addr, fd, conns[i].peer,
+                                      sizeof conns[i].peer);
                     }
                 }
             }
@@ -505,10 +578,23 @@ int main(int argc, char **argv) {
 
         for (nfds_t k = 1; k < n_clients; k++) {
             struct x12_conn *c = &conns[slot_of[k]];
-            if (pfd[k].revents & (POLLERR | POLLHUP)) {
+            if (c->tls_handshaking) {
+                if (x12_now_ns() >= c->tls_deadline ||
+                    (pfd[k].revents & (POLLERR | POLLHUP | POLLNVAL))) {
+                    x12_conn_kill(c, "TLS handshake failed or timed out");
+                } else if (pfd[k].revents & c->tls_wait_events) {
+                    int result = x12_net_handshake(c->tls, &c->tls_wait_events);
+                    if (result < 0) x12_conn_kill(c, "TLS handshake failed");
+                    else if (result > 0) c->tls_handshaking = 0;
+                }
+                if (!c->dead) continue;
+            }
+            if ((pfd[k].revents & (POLLERR | POLLHUP | POLLNVAL)) &&
+                !(pfd[k].revents & POLLIN)) {
                 x12_conn_kill(c, "poll error");
             } else {
                 if (pfd[k].revents & POLLIN) {
+                    recent_input = 1;
                     x12_conn_read(c, x12_dispatch);
                 }
                 if (pfd[k].revents & POLLOUT) {
@@ -613,8 +699,14 @@ int main(int argc, char **argv) {
     }
 
     for (size_t i = 0; i < X12_MAX_CLIENTS; i++) {
+        if (conns[i].parked || conns[i].fd >= 0) {
+            client_teardown(&conns[i]);
+        }
+        x12_net_tls_free(conns[i].tls);
+        conns[i].tls = NULL;
         if (conns[i].fd >= 0) {
             close(conns[i].fd);
+            conns[i].fd = -1;
         }
     }
     x12_comp_shutdown();

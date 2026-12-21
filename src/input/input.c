@@ -4,6 +4,7 @@
 #include "input.h"
 
 #include <string.h>
+#include <stdio.h>
 
 #include "x12_protocol.h"
 #include "objects.h"
@@ -16,7 +17,15 @@ static struct x12_input_event queue[IN_QUEUE_CAP];
 static size_t q_head, q_tail;
 
 static int32_t ptr_x, ptr_y;
+static int32_t latest_x, latest_y;
+static uint64_t latest_position_serial;
 static uint32_t ev_serial = 1;
+
+static uint32_t next_input_serial(void) {
+    uint32_t serial = ev_serial++;
+    if (!ev_serial) ev_serial = 1;
+    return serial;
+}
 
 static const x12_iface_desc *if_pointer, *if_keyboard, *if_popup;
 static uint32_t st_pressed, st_released, ax_v, ax_h;
@@ -29,6 +38,8 @@ struct x12_target {
 
 static struct x12_target hover_t, kb_t, grab_t;
 static int has_hover, has_kb, has_grab;
+static struct x12_target button_grab_t;
+static uint32_t buttons_down;
 
 // issued input serials with their owner, a popup grab must reference a
 // button press the very same client actually received, anything else is
@@ -72,6 +83,11 @@ static int32_t sum_delta(int32_t a, int32_t b) {
 }
 
 void x12_input_push(const struct x12_input_event *e) {
+    if (e->kind == IN_MOTION) {
+        latest_x = e->x;
+        latest_y = e->y;
+        if (++latest_position_serial == 0) ++latest_position_serial;
+    }
     // Under pressure keep the newest absolute position in a motion burst.
     // Never merge across a key, button or wheel event.
     size_t used = (q_tail + IN_QUEUE_CAP - q_head) % IN_QUEUE_CAP;
@@ -88,11 +104,20 @@ void x12_input_push(const struct x12_input_event *e) {
     }
     size_t next = (q_tail + 1) % IN_QUEUE_CAP;
     if (next == q_head) {
-        // queue full means the host is flooding, drop the newest event
-        return;
+        // Drain before dropping a release: leaving a button pressed would
+        // otherwise wedge the recipient indefinitely.
+        x12_input_dispatch();
+        next = (q_tail + 1) % IN_QUEUE_CAP;
+        if (next == q_head) return;
     }
     queue[q_tail] = *e;
     q_tail = next;
+}
+
+uint64_t x12_input_latest_position(int32_t *x, int32_t *y) {
+    *x = latest_x;
+    *y = latest_y;
+    return latest_position_serial;
 }
 
 static int pop(struct x12_input_event *e) {
@@ -134,6 +159,7 @@ static void resolve_tables(void) {
         x12_input_enum("axis_kind", "vertical-scroll", &ax_v) != 0 ||
         x12_input_enum("axis_kind", "horizontal-scroll", &ax_h) != 0) {
         // missing tables are a build defect, the router degrades to silence
+        fprintf(stderr, "x12-server: input protocol enums unavailable; input disabled\n");
         if_pointer = if_keyboard = if_popup = 0;
     }
     resolved = 1;
@@ -175,7 +201,7 @@ static void send_keyboard(const struct x12_target *t, const char *evt,
 static uint32_t mods_depressed, mods_locked;
 
 static void send_modifiers(const struct x12_target *t) {
-    uint32_t ser = ev_serial++;
+    uint32_t ser = next_input_serial();
     x12_arg args[5] = {
         { .u64 = ser },
         { .u64 = mods_depressed },
@@ -211,7 +237,7 @@ static void track_modifiers(uint32_t key, uint32_t pressed) {
     } else {
         mods_depressed &= ~bit;
     }
-    if (old_d != mods_depressed || old_l != mods_locked) {
+    if ((old_d != mods_depressed || old_l != mods_locked) && has_kb && target_alive(&kb_t)) {
         send_modifiers(&kb_t);
     }
 }
@@ -235,7 +261,7 @@ static void send_hover_transition(struct x12_target new_t) {
         return;
     }
     if (has_hover && target_alive(&hover_t)) {
-        uint32_t ser = ev_serial++;
+        uint32_t ser = next_input_serial();
         x12_arg leave[2] = { { .u64 = ser },
                              { .u64 = hover_t.surface_id } };
         send_pointer(&hover_t, "leave", leave, 2);
@@ -244,12 +270,12 @@ static void send_hover_transition(struct x12_target new_t) {
     if (has_new && target_alive(&new_t)) {
         int idx = x12_windows_find(new_t.client, new_t.surface_id);
         const struct x12_winview *v = x12_windows_at(idx);
-        uint32_t ser = ev_serial++;
+        uint32_t ser = next_input_serial();
         x12_arg enter[4] = {
             { .u64 = ser },
             { .u64 = v->surface_id },
-            { .i64 = (int64_t)(ptr_x - v->x) * FIXED_ONE },
-            { .i64 = (int64_t)(ptr_y - v->y) * FIXED_ONE },
+            { .i64 = ((int64_t)ptr_x - v->x) * FIXED_ONE },
+            { .i64 = ((int64_t)ptr_y - v->y) * FIXED_ONE },
         };
         send_pointer(&new_t, "enter", enter, 4);
         note_serial(ser, new_t.client, 0);
@@ -266,8 +292,8 @@ static void send_pointer_motion(const struct x12_target *t, const struct x12_inp
     const struct x12_winview *v = x12_windows_at(idx);
     x12_arg motion[5] = {
         { .u64 = v->surface_id },
-        { .i64 = (int64_t)(ptr_x - v->x) * FIXED_ONE },
-        { .i64 = (int64_t)(ptr_y - v->y) * FIXED_ONE },
+        { .i64 = ((int64_t)ptr_x - v->x) * FIXED_ONE },
+        { .i64 = ((int64_t)ptr_y - v->y) * FIXED_ONE },
         { .i64 = e->dx },
         { .i64 = e->dy },
     };
@@ -285,14 +311,14 @@ static void set_keyboard_focus(struct x12_target t) {
         return;
     }
     if (has_kb && target_alive(&kb_t)) {
-        uint32_t ser = ev_serial++;
+        uint32_t ser = next_input_serial();
         x12_arg leave[2] = { { .u64 = ser },
                              { .u64 = kb_t.surface_id } };
         send_keyboard(&kb_t, "leave", leave, 2);
         note_serial(ser, kb_t.client, 0);
     }
     if (has_new && target_alive(&t)) {
-        uint32_t ser = ev_serial++;
+        uint32_t ser = next_input_serial();
         x12_arg enter[3] = {
             { .u64 = ser },
             { .u64 = t.surface_id },
@@ -316,7 +342,6 @@ static void dismiss_popup(const struct x12_target *t) {
         }
         return;
     }
-    const struct x12_winview *v = x12_windows_at(idx);
     struct x12_object *surf =
         x12_objects_get(&t->client->objects, t->surface_id);
     if (surf && surf->kind == OBJ_SURFACE &&
@@ -331,7 +356,6 @@ static void dismiss_popup(const struct x12_target *t) {
         has_hover = 0;
     }
     x12_windows_remove(idx);
-    (void)v;
 }
 
 static void route_motion(const struct x12_input_event *e) {
@@ -344,6 +368,11 @@ static void route_motion(const struct x12_input_event *e) {
         send_pointer_motion(&grab_t, e);
         return;
     }
+    if (buttons_down && target_alive(&button_grab_t)) {
+        send_hover_transition(button_grab_t);
+        send_pointer_motion(&button_grab_t, e);
+        return;
+    }
     struct x12_target t = target_at(ptr_x, ptr_y);
     send_hover_transition(t);
     if (t.client) {
@@ -352,26 +381,26 @@ static void route_motion(const struct x12_input_event *e) {
 }
 
 static void route_button(uint32_t button, uint32_t pressed) {
-    struct x12_target t = has_grab ? grab_t : target_at(ptr_x, ptr_y);
+    struct x12_target t = has_grab ? grab_t :
+        (buttons_down && target_alive(&button_grab_t) ? button_grab_t : target_at(ptr_x, ptr_y));
     if (has_grab && pressed && t.client) {
         int idx = x12_windows_find(t.client, t.surface_id);
-        // a dying popup lost its window slot already, no view means the
-        // press cannot be inside and the dismiss reroute still applies
-        const struct x12_winview *v = idx >= 0 ? x12_windows_at(idx) : NULL;
+        const struct x12_winview *v = x12_windows_at(idx);
         int inside = v && ptr_x >= v->x && ptr_y >= v->y &&
-                     (uint32_t)(ptr_x - v->x) < v->width &&
-                     (uint32_t)(ptr_y - v->y) < v->height;
+                     (uint64_t)((int64_t)ptr_x - v->x) < v->width &&
+                     (uint64_t)((int64_t)ptr_y - v->y) < v->height;
         if (!inside) {
             // press outside an armed popup dismisses it, the press itself
             // is then rerouted as if the popup never held the pointer
             dismiss_popup(&grab_t);
             t = target_at(ptr_x, ptr_y);
+            send_hover_transition(t);
         }
     }
     if (!t.client) {
         return;
     }
-    uint32_t ser = ev_serial++;
+    uint32_t ser = next_input_serial();
     x12_arg args[3] = {
         { .u64 = ser },
         { .u64 = button },
@@ -379,6 +408,16 @@ static void route_button(uint32_t button, uint32_t pressed) {
     };
     send_pointer(&t, "button", args, 3);
     note_serial(ser, t.client, pressed);
+    if (!has_grab && button >= 1 && button <= 3) {
+        uint32_t bit = 1u << (button - 1);
+        if (pressed) {
+            if (!buttons_down) button_grab_t = t;
+            buttons_down |= bit;
+        } else {
+            buttons_down &= ~bit;
+            if (!buttons_down) send_hover_transition(target_at(ptr_x, ptr_y));
+        }
+    }
     if (!pressed) {
         return;
     }
@@ -395,9 +434,10 @@ static void route_button(uint32_t button, uint32_t pressed) {
 
 static void route_key(uint32_t key, uint32_t pressed) {
     if (!has_kb || !target_alive(&kb_t)) {
+        track_modifiers(key, pressed);
         return;
     }
-    uint32_t ser = ev_serial++;
+    uint32_t ser = next_input_serial();
     x12_arg args[3] = {
         { .u64 = ser },
         { .u64 = key },
@@ -408,25 +448,40 @@ static void route_key(uint32_t key, uint32_t pressed) {
     track_modifiers(key, pressed);
 }
 
-// A surface can change under a stationary pointer. Send the new enter
-// (including its coordinates) before the axis event.
+// discrete wheel steps carry the axis event and an immediate frame, the
+// frame delimits the scroll group so clients may act after it. a smooth
+// scrolling source would emit axis_stop, a notched wheel never does.
+// hover transitions ride motion: the axis reaches the window under the
+// pointer through target_at without an implicit re-enter
 static void route_axis(uint32_t axis, int32_t value) {
-    struct x12_target t = has_grab ? grab_t : target_at(ptr_x, ptr_y);
-    send_hover_transition(t);
+    if (axis != ax_v && axis != ax_h) return;
+    struct x12_target t = has_grab ? grab_t :
+        (buttons_down && target_alive(&button_grab_t) ? button_grab_t : target_at(ptr_x, ptr_y));
     if (!t.client) {
         return;
     }
     x12_arg ax[2] = {
-        { .u64 = axis == ax_v ? ax_v : ax_h },
+        { .u64 = axis },
         { .i64 = value },
     };
     send_pointer(&t, "axis", ax, 2);
     send_pointer(&t, "frame", 0, 0);
 }
 
+static void route_axis_stop(uint32_t axis) {
+    if (axis != ax_v && axis != ax_h) return;
+    struct x12_target t = has_grab ? grab_t :
+        (buttons_down && target_alive(&button_grab_t) ? button_grab_t : target_at(ptr_x, ptr_y));
+    if (!t.client) return;
+    x12_arg arg[1] = {{ .u64 = axis }};
+    send_pointer(&t, "axis_stop", arg, 1);
+    send_pointer(&t, "frame", 0, 0);
+}
+
 void x12_input_dispatch(void) {
     resolve_tables();
     if (!if_pointer || !if_keyboard) {
+        q_head = q_tail;
         return;
     }
     // stale focus entries vanish first, a dead client must not receive
@@ -440,6 +495,7 @@ void x12_input_dispatch(void) {
     if (has_grab && !target_alive(&grab_t)) {
         has_grab = 0;
     }
+    if (buttons_down && !target_alive(&button_grab_t)) buttons_down = 0;
     struct x12_input_event e;
     while (pop(&e)) {
         switch (e.kind) {
@@ -455,8 +511,15 @@ void x12_input_dispatch(void) {
         case IN_AXIS:
             route_axis(e.axis, e.value);
             break;
+        case IN_AXIS_STOP:
+            route_axis_stop(e.axis);
+            break;
         }
     }
+    // The window stack can change without pointer motion.
+    struct x12_target target = has_grab ? grab_t :
+        (buttons_down && target_alive(&button_grab_t) ? button_grab_t : target_at(ptr_x, ptr_y));
+    send_hover_transition(target);
 }
 
 void x12_input_pointer(int32_t *x, int32_t *y, struct x12_conn **c) {

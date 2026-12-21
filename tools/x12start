@@ -24,11 +24,13 @@ usage: x12start [options] [command ...]
   -s WxH        canvas size (default 1280x800)
   -sock ADDR    x12 listen address (default /tmp/x12-<uid>.sock)
   -ppm PATH     write the frame to a ppm after every draw
+  -hdr          request HDR10 on supported KMS outputs (implies -kms)
   -kms          output to the real drm screen (card from X12_KMS_NODE
                 or automatic selection by connected monitor)
+  -zink         request GLES over Vulkan via Mesa Zink for the server
   -gpu          request GL (override render node with X12_GPU_NODE)
   -no-gpu       hold the gl canvas off, the cpu path owns the screen
-  -grants LIST  comm names the isolation lets see the window tree
+  -grants LIST  executables the isolation lets see the window tree (names resolved via PATH to absolute paths)
                 (desktop shells come granted by default)
   -h            this help
 
@@ -54,6 +56,8 @@ size=1280x800
 sock=/tmp/x12-$(id -u).sock
 ppm=
 kms=no
+hdr=no
+zink=no
 gpu=no
 grants=${X12_BRIDGE_GRANTS:-}
 if [ -z "$grants" ]; then
@@ -61,7 +65,7 @@ if [ -z "$grants" ]; then
     # desktops and settings daemons read the ewmh properties off the
     # root window, without the grant they starve and fall over
     grants=xwininfo,xdotool,xrandr
-    grants=$grants,xfce4-session,xfce4-panel,xfdesktop,xfsettingsd
+    grants=$grants,xfce4-session,xfce4-panel,xfdesktop,xfsettingsd,xfce4-display-s
     grants=$grants,wrapper-1.0,wrapper-2.0
     grants=$grants,plasmashell,gnome-shell,mate-panel,lxqt-panel
 fi
@@ -73,7 +77,9 @@ while [ $# -gt 0 ]; do
     -sock)   [ $# -ge 2 ] || usage 1; sock=$2; shift 2;;
     -ppm)    [ $# -ge 2 ] || usage 1; ppm=$2; shift 2;;
     -grants) [ $# -ge 2 ] || usage 1; grants=$grants,$2; shift 2;;
+    -hdr)    kms=yes; hdr=yes; shift;;
     -kms)    kms=yes; shift;;
+    -zink)   zink=yes; gpu=yes; shift;;
     -gpu)    gpu=yes; shift;;
     -no-gpu) gpu=skip; shift;;
     -h)      usage 0;;
@@ -85,6 +91,25 @@ done
 
 [ -x "$server" ] || { echo "x12start: no $server, run sh tools/build.sh" >&2; exit 1; }
 [ -x "$bridge" ] || { echo "x12start: no $bridge, run sh tools/bridge_build.sh" >&2; exit 1; }
+
+# grants name executables: bare names resolve through PATH to absolute
+# paths, the bridge matches /proc/<pid>/exe and never trusts a claimed
+# process name (comm is whatever prctl says). an unresolvable name
+# grants nothing and says so, a desktop component that is not
+# installed needs no grant
+resolved_grants=
+for grant in $(printf %s "$grants" | tr ',' ' '); do
+    case $grant in
+    /*) grant_path=$grant;;
+    *) grant_path=$(command -v "$grant" 2>/dev/null || true);;
+    esac
+    if [ -n "$grant_path" ]; then
+        resolved_grants=${resolved_grants:+$resolved_grants,}$grant_path
+    else
+        echo "x12start: grant for $grant dropped, not found in PATH" >&2
+    fi
+done
+grants=$resolved_grants
 
 # the x server compiles its keymap with xkbcomp and dies without it
 if [ ! -x /usr/bin/xkbcomp ] && ! command -v xkbcomp >/dev/null 2>&1; then
@@ -131,10 +156,8 @@ cleanup() {
     [ -n "$bridge_pid" ] && kill -9 "$bridge_pid" 2>/dev/null
     [ -n "$server_pid" ] && kill -9 "$server_pid" 2>/dev/null
     rm -f "/tmp/.X$num-lock" "/tmp/.X11-unix/X$num"
-    case $sock in
-    tcp:*|tls:*) ;;
-    *) rm -f "$sock";;
-    esac
+    # The server removes the socket it created. Never remove an arbitrary
+    # user-supplied path, especially when startup failed before bind.
 }
 trap cleanup EXIT
 trap 'exit 130' INT TERM HUP
@@ -163,6 +186,9 @@ fi
 # when there is drm and a ppm we can watch when there is not
 start_server() {
     if [ "$gpu" = yes ]; then
+        if [ "$zink" = yes ]; then
+            export MESA_LOADER_DRIVER_OVERRIDE=zink GALLIUM_DRIVER=zink
+        fi
         if [ -n "${X12_GPU_NODE:-}" ]; then
             set -- "$@" --gpu-node "$X12_GPU_NODE"
         else
@@ -171,6 +197,7 @@ start_server() {
     fi
     if [ "$run_kms" = yes ]; then
         set -- "$@" --kms
+        if [ "$hdr" = yes ]; then set -- "$@" --hdr; fi
         if [ -n "$kms_node" ]; then
             set -- "$@" --kms-node "$kms_node"
         fi
@@ -257,14 +284,12 @@ while :; do
 
     # this attempt is dead, sweep it away whole
     [ -n "$bridge_pid" ] && kill -9 "$bridge_pid" 2>/dev/null
+    [ -n "$server_pid" ] && kill "$server_pid" 2>/dev/null
+    sleep 1
     [ -n "$server_pid" ] && kill -9 "$server_pid" 2>/dev/null
     bridge_pid=
     server_pid=
     rm -f "/tmp/.X$num-lock" "/tmp/.X11-unix/X$num"
-    case $sock in
-    tcp:*|tls:*) ;;
-    *) rm -f "$sock";;
-    esac
 
     if [ "$auto_kms" = yes ] && [ "$attempt" -eq 1 ]; then
         echo "x12start: no drm output, falling back to a ppm" >&2
@@ -288,7 +313,13 @@ note=
 echo "x12start: session on $display (x12 on $sock)$note"
 
 DISPLAY=:$num
-export DISPLAY
+# Do not let applications connect to the parent Wayland session when X12 is
+# launched from a Wayland compositor. This environment belongs to Xx12.
+unset WAYLAND_DISPLAY WAYLAND_SOCKET
+XDG_SESSION_TYPE=x11
+GDK_BACKEND=x11
+QT_QPA_PLATFORM=xcb
+export DISPLAY XDG_SESSION_TYPE GDK_BACKEND QT_QPA_PLATFORM
 
 status=0
 if [ $# -gt 0 ]; then

@@ -5,6 +5,38 @@
 #include "cpu.h"
 
 #include <string.h>
+#include <math.h>
+
+// SDR fallback for PQ windows. Decode ST 2084, transform to linear sRGB,
+// compress highlights with a shared gain, then apply the sRGB transfer.
+static uint32_t pq_sdr(const uint8_t *p) {
+    static float linear[1024];
+    static uint8_t srgb[4097];
+    if (!srgb[4096]) {
+        for (int i=0;i<1024;i++) {
+            double v=pow(i/1023.,32./2523);
+            linear[i]=10000*pow(fmax(v-3424./4096,0)/(2413./128-2392./128*v),16384./2610);
+        }
+        for (int i=0;i<=4096;i++) {
+            double v=i/4096.;
+            srgb[i]=lround(255*(v<=.0031308 ? 12.92*v : 1.055*pow(v,1/2.4)-.055));
+        }
+    }
+    uint32_t word;
+    memcpy(&word,p,4);
+    float r=linear[word>>20&1023], g=linear[word>>10&1023], b=linear[word&1023];
+    float c[]={1.66049f*r-.58764f*g-.07285f*b,
+              -.12455f*r+1.1329f*g-.00835f*b,
+              -.01815f*r-.10058f*g+1.11873f*b};
+    float peak=fmaxf(0,fmaxf(c[0],fmaxf(c[1],c[2])));
+    float gain=4096*1.1f/(100+peak);
+    uint32_t result=255;
+    for (int i=0;i<3;i++) {
+        int idx=(int)(c[i]*gain+.5f);
+        result=(result<<8)|srgb[idx<0 ? 0 : idx>4096 ? 4096 : idx];
+    }
+    return result;
+}
 
 #if defined(__SSE2__) && !defined(X12_NO_SIMD)
 #include <emmintrin.h>
@@ -67,16 +99,14 @@ void x12_cpu_fill(uint32_t *fb, uint32_t fb_w, uint32_t fb_h,
                   const struct x12_rect *r, uint32_t color) {
     // clip to the framebuffer, a negative origin must not wrap around
     // into a huge unsigned index and land outside the buffer
-    int32_t x0 = r->x < 0 ? 0 : r->x;
-    int32_t y0 = r->y < 0 ? 0 : r->y;
-    int32_t x1 = r->x + (int32_t)r->w < (int32_t)fb_w
-                     ? r->x + (int32_t)r->w
-                     : (int32_t)fb_w;
-    int32_t y1 = r->y + (int32_t)r->h < (int32_t)fb_h
-                     ? r->y + (int32_t)r->h
-                     : (int32_t)fb_h;
-    for (int32_t y = y0; y < y1; y++) {
-        for (int32_t x = x0; x < x1; x++) {
+    int64_t x0 = r->x < 0 ? 0 : r->x;
+    int64_t y0 = r->y < 0 ? 0 : r->y;
+    int64_t x1 = (int64_t)r->x + r->w;
+    int64_t y1 = (int64_t)r->y + r->h;
+    if (x1 > fb_w) x1 = fb_w;
+    if (y1 > fb_h) y1 = fb_h;
+    for (int64_t y = y0; y < y1; y++) {
+        for (int64_t x = x0; x < x1; x++) {
             fb[(size_t)y * fb_w + (size_t)x] = color;
         }
     }
@@ -171,6 +201,10 @@ void x12_cpu_blend_view(uint32_t *fb, uint32_t fb_w, uint32_t fb_h,
             }
             uint32_t *dst = &fb[(size_t)y * fb_w + x];
             const uint8_t *sp = row + 4u * vx;
+            if (ref->format == X12_FORMAT_PQ10) {
+                *dst=pq_sdr(sp);
+                continue;
+            }
             if (ref->format != X12_FORMAT_ARGB8888) {
                 // opaque buffer, straight copy of the color bytes
                 *dst = (uint32_t)sp[0] | ((uint32_t)sp[1] << 8) |

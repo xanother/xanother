@@ -45,7 +45,7 @@ void x12_output_unbind(struct x12_conn *c);
 // screen, kind is the x12_output present_kind wire value and ns is the
 // scanout moment the display picked the frame up. the slot picks the
 // output whose bindings hear it
-void x12_output_present(int slot, uint64_t token, uint32_t kind, uint64_t ns);
+void x12_output_present(struct x12_conn *owner, int slot, uint64_t token, uint32_t kind, uint64_t ns);
 
 // which screen slot a bound output object names, -1 when the object
 // holds no output binding

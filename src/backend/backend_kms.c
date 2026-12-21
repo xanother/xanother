@@ -138,34 +138,15 @@ static void probe_crtc_events(void) {
         fprintf(stderr,"kms: no CRTC event identifiers, multi-output uses readback\n");
 }
 static uint32_t pres_fb[2*X12_GPU_HEADS];
-static int pres_tested[2*X12_GPU_HEADS];
+static int pres_tested[2];
 static uint64_t pres_generation[2*X12_GPU_HEADS];
 static uint64_t failed_generation;
 static int pres_front = -1, pres_pending = -1;
-// split present: per head flip state, a monitor mid flip keeps scanning
-// its frame while the others follow their own refresh
-static int pres_head_pending[X12_GPU_HEADS]; // slot in flight, -1 idle
-static int pres_head_front[X12_GPU_HEADS];   // slot on screen, -1 none
-static struct pres_head_tag {
-    uint32_t magic;
-    int slot, head;
-    uintptr_t cookie;
-} pres_head_tag[X12_GPU_HEADS];
-static uintptr_t pres_cookie;
-// the gpu present watchdog: a flip the kernel never reports wedges the
-// whole gbm path (the slots never reopen, every later present returns
-// "busy" and the compositor keeps painting a canvas nobody shows).
-// past the grace window the backend retires the gbm path for the
-// session and the compositor walks down to the gl readback, which
-// always ends in a dumb-buffer flip the screen takes
-static int pres_disabled;
-static int64_t pres_stuck_since_ns;
 static int flip_logged, flip_slow;
 static uint64_t waiting_since;
 static int repaint_after_resume;
 static void flip_landed(const char *path) {
     waiting_since = 0;
-    pres_stuck_since_ns = 0;
     if (!flip_logged || flip_slow)
         fprintf(stderr, "kms: %s flip confirmed (%s)\n",
                 flip_slow ? "delayed" : "first", path);
@@ -236,18 +217,19 @@ static void fps_report(void) {
     }
 }
 
-// static HDR output metadata: the blob arms every head that exposes
-// HDR_OUTPUT_METADATA with the static description of a bt.2020 pq
-// panel. the enums the metadata needs are spelled out locally so the
-// build does not grow a kernel header dependency
-#ifndef HDMI_STATIC_METADATA_TYPE1
-#define HDMI_STATIC_METADATA_TYPE1 1
-#endif
-#ifndef HDMI_EOTF_SMPTE_ST2084
-#define HDMI_EOTF_SMPTE_ST2084 2
-#endif
-
+#include "hdr10.h"
+static struct hdr10_lut hdr_lut;
 static uint32_t hdr_blob[X12_OUT_MAX];
+static uint64_t old_cs[X12_OUT_MAX], old_bpc[X12_OUT_MAX];
+static int hdr_active(void) {
+    for (int i=0; i<n_out_slots; i++) if (hdr_blob[i]) return 1;
+    return 0;
+}
+static int prop_get(uint32_t, uint32_t, const char *, uint64_t *);
+static int dumb_format(int, struct dumb_bo *, uint32_t, uint32_t, int);
+static void dumb_free(int, struct dumb_bo *);
+static void fill_black(struct dumb_bo *, uint32_t, uint32_t);
+static void cursor_hide(void);
 
 static uint32_t conn_prop_id(uint32_t obj, const char *name) {
     drmModeObjectPropertiesPtr ps =
@@ -294,25 +276,67 @@ static uint64_t conn_prop_enum(uint32_t obj, const char *prop,
     return ret;
 }
 
+// Modeset the XR30 plane and its color signalling as one transaction.
+static int hdr_commit(int i, uint32_t blob, uint64_t cs, uint64_t bpc, uint32_t fb) {
+    struct output *o = &outs[i];
+    drmModeAtomicReqPtr req = drmModeAtomicAlloc();
+    if (!req) return 0;
+    const char *names[] = {"HDR_OUTPUT_METADATA","Colorspace","max bpc"};
+    uint64_t values[] = {blob,cs,bpc};
+    int ok = 0;
+    for (int j=0; j<3; j++) {
+        uint32_t id = conn_prop_id(o->conn_id, names[j]);
+        if (!id || drmModeAtomicAddProperty(req,o->conn_id,id,values[j]) < 0) goto done;
+    }
+    if (fb && drmModeAtomicAddProperty(req,o->plane_id,pl_props.fb_id,fb) < 0) goto done;
+    ok = !drmModeAtomicCommit(card_fd,req,DRM_MODE_ATOMIC_ALLOW_MODESET |
+                             DRM_MODE_ATOMIC_TEST_ONLY,NULL) &&
+         !drmModeAtomicCommit(card_fd,req,DRM_MODE_ATOMIC_ALLOW_MODESET,NULL);
+done:
+    drmModeAtomicFree(req);
+    return ok;
+}
+
+static void hdr_clear_slot(int i) {
+    if (i<0 || i>=X12_OUT_MAX || !hdr_blob[i]) return;
+    if (!hdr_commit(i,0,old_cs[i],old_bpc[i],0))
+        fprintf(stderr,"kms: HDR restore failed on %s\n",outs[i].name);
+    drmModeDestroyPropertyBlob(card_fd,hdr_blob[i]);
+    hdr_blob[i]=0;
+}
+
+static int hdr_capable(int i) {
+    uint32_t id=outs[i].conn_id;
+    uint64_t edid, prior;
+    if (prop_get(DRM_MODE_OBJECT_CONNECTOR,id,"EDID",&edid) || !edid ||
+        prop_get(DRM_MODE_OBJECT_CONNECTOR,id,"HDR_OUTPUT_METADATA",&prior) || prior ||
+        prop_get(DRM_MODE_OBJECT_CONNECTOR,id,"Colorspace",&old_cs[i]) ||
+        prop_get(DRM_MODE_OBJECT_CONNECTOR,id,"max bpc",&old_bpc[i])) return 0;
+    drmModePropertyBlobPtr b=drmModeGetPropertyBlob(card_fd,edid);
+    if (!b) return 0;
+    int ok=hdr10_sink(b->data,b->length);
+    drmModeFreePropertyBlob(b);
+    return ok;
+}
+
 static void hdr_arm(void) {
+    if (!atomic_ok || !pl_props.fb_id || pres_pending >= 0) return;
     for (int i = 0; i < n_out_slots; i++) {
         struct output *o = &outs[i];
-        if (!o->live || !o->conn_id || hdr_blob[i]) {
-            continue;
-        }
-        uint32_t prop = conn_prop_id(o->conn_id, "HDR_OUTPUT_METADATA");
-        if (!prop) {
-            fprintf(stderr, "kms backend: head %s has no HDR_OUTPUT_METADATA\n",
-                    o->name);
+        if (!output_active(o) || !o->plane_id || hdr_blob[i] ||
+            o->pending >= 0 || so_front[i]) continue;
+        uint64_t cs=conn_prop_enum(o->conn_id,"Colorspace","BT2020_RGB");
+        if (!cs || !hdr_capable(i)) {
+            fprintf(stderr,"kms: %s lacks verified HDR10 support, retaining SDR\n",o->name);
             continue;
         }
         struct hdr_output_metadata meta;
         memset(&meta, 0, sizeof meta);
-        meta.metadata_type = HDMI_STATIC_METADATA_TYPE1;
+        meta.metadata_type = 0 /* kernel Type 1 */;
         struct hdr_metadata_infoframe *fi = &meta.hdmi_metadata_type1;
-        fi->eotf = HDMI_EOTF_SMPTE_ST2084;
-        fi->metadata_type = HDMI_STATIC_METADATA_TYPE1;
-        // BT.2020 primaries corrected from DCI-P3
+        fi->eotf = 2 /* ST 2084 */;
+        fi->metadata_type = 0 /* kernel Type 1 */;
+        // ITU-R BT.2020 chromaticities, encoded in 0.00002 units.
         fi->display_primaries[0].x = 35400;
         fi->display_primaries[0].y = 14600;
         fi->display_primaries[1].x = 8500;
@@ -322,53 +346,38 @@ static void hdr_arm(void) {
         fi->white_point.x = 15635;
         fi->white_point.y = 16450;
         fi->max_display_mastering_luminance = 1000;
-        fi->min_display_mastering_luminance = 1;
-        fi->max_cll = 1000;
-        fi->max_fall = 400;
+        fi->max_cll = fi->max_fall = 1000;
         uint32_t blob = 0;
-        if (drmModeCreatePropertyBlob(card_fd, &meta, sizeof meta, &blob) !=
-            0) {
-            fprintf(stderr, "kms backend: hdr blob refused on %s: %s\n",
-                    o->name, strerror(errno));
-            drmModeDestroyPropertyBlob(card_fd, blob);
+        if (drmModeCreatePropertyBlob(card_fd,&meta,sizeof meta,&blob)) continue;
+        struct dumb_bo next[2]={0};
+        uint32_t w=o->mode.hdisplay, h=o->mode.vdisplay;
+        int k;
+        for (k=0;k<2;k++) {
+            if (dumb_format(card_fd,&next[k],w,h,1)) break;
+            fill_black(&next[k],w,h);
+        }
+        if (k!=2 || !hdr_commit(i,blob,cs,10,next[0].fb_id)) {
+            for (k=0;k<2;k++) dumb_free(card_fd,&next[k]);
+            drmModeDestroyPropertyBlob(card_fd,blob);
+            fprintf(stderr,"kms: %s rejected HDR10, retaining SDR\n",o->name);
             continue;
         }
-        if (drmModeObjectSetProperty(card_fd, o->conn_id,
-                                     DRM_MODE_OBJECT_CONNECTOR, prop,
-                                     blob) != 0) {
-            fprintf(stderr, "kms backend: hdr metadata refused on %s: %s\n",
-                    o->name, strerror(errno));
-            drmModeDestroyPropertyBlob(card_fd, blob);
-            continue;
+        if (!hdr_lut.pq[65535]) hdr10_init(&hdr_lut);
+        cursor_hide();
+        for (k=0;k<2;k++) {
+            dumb_free(card_fd,&o->slot[k]);
+            o->slot[k]=next[k];
         }
-        hdr_blob[i] = blob;
-        fprintf(stderr, "kms backend: hdr armed on %s (pq, bt.2020)\n",
-                o->name);
-        uint64_t cs =
-            conn_prop_enum(o->conn_id, "Colorspace", "BT2020_RGB");
-        if (cs) {
-            uint32_t cs_id = conn_prop_id(o->conn_id, "Colorspace");
-            drmModeObjectSetProperty(card_fd, o->conn_id,
-                                     DRM_MODE_OBJECT_CONNECTOR, cs_id, cs);
-        }
+        o->front=0;
+        hdr_blob[i]=blob;
+        repaint_after_resume=1;
+        fprintf(stderr,"kms: %s XR30 BT.2020 PQ, SDR white 203 nits\n",o->name);
     }
 }
 
 static void hdr_disarm(void) {
     for (int i = 0; i < X12_OUT_MAX; i++) {
-        if (!hdr_blob[i]) {
-            continue;
-        }
-        struct output *o = &outs[i];
-        if (o->conn_id) {
-            uint32_t prop = conn_prop_id(o->conn_id, "HDR_OUTPUT_METADATA");
-            if (prop) {
-                drmModeObjectSetProperty(card_fd, o->conn_id,
-                                         DRM_MODE_OBJECT_CONNECTOR, prop, 0);
-            }
-        }
-        drmModeDestroyPropertyBlob(card_fd, hdr_blob[i]);
-        hdr_blob[i] = 0;
+        hdr_clear_slot(i);
     }
 }
 
@@ -392,6 +401,10 @@ static void push_event(int kind, uint32_t cookie, uint64_t ts, int out) {
 static void dumb_free(int fd, struct dumb_bo *b);
 
 static int dumb_alloc(int fd, struct dumb_bo *b, uint32_t w, uint32_t h) {
+    return dumb_format(fd,b,w,h,0);
+}
+
+static int dumb_format(int fd, struct dumb_bo *b, uint32_t w, uint32_t h, int ten) {
     struct drm_mode_create_dumb arg = { .width = w, .height = h, .bpp = 32 };
     if (drmIoctl(fd, DRM_IOCTL_MODE_CREATE_DUMB, &arg) != 0) {
         return -1;
@@ -402,7 +415,11 @@ static int dumb_alloc(int fd, struct dumb_bo *b, uint32_t w, uint32_t h) {
     b->handle = arg.handle;
     b->pitch = arg.pitch;
     b->size = arg.size;
-    if (drmModeAddFB(fd, w, h, 24, 32, b->pitch, b->handle, &b->fb_id) !=
+    if (ten) {
+        uint32_t handles[4]={b->handle}, pitches[4]={b->pitch}, offsets[4]={0};
+        if (drmModeAddFB2(fd,w,h,DRM_FORMAT_XRGB2101010,handles,pitches,offsets,&b->fb_id,0))
+            goto fail;
+    } else if (drmModeAddFB(fd, w, h, 24, 32, b->pitch, b->handle, &b->fb_id) !=
         0) {
         goto fail;
     }
@@ -465,7 +482,7 @@ static void cursor_reset(void) {
 
 static int kms_cursor(int32_t x, int32_t y, uint32_t w, uint32_t h,
                       const uint8_t *pixels, uint32_t stride, uint64_t serial) {
-    if (!pixels) { cursor_hide(); return 0; }
+    if (!pixels || hdr_active()) { cursor_hide(); return 0; }
     if (seat_paused || ppm_path[0] || pointer_plane.disabled || !w || !h ||
         !serial || stride < (uint64_t)w * 4 || getenv("X12_SW_CURSOR")) return 0;
     struct output *head = NULL;
@@ -524,47 +541,6 @@ failed:
 static void vrr_restore(struct output *o);
 static void vrr_start(struct output *o);
 
-// the compositor hook the readback fallback needs once the gbm path
-// retires: the canvas the screen stopped mirroring must repaint whole
-void x12_comp_full_damage(void);
-
-// every round checks whether a gbm flip the kernel never confirmed
-// wedged the present slots; past the grace window the gbm path retires
-// for the session and the compositor walks down to the gl readback,
-// which always ends in a dumb-buffer flip the screen takes
-static void pres_watchdog(void) {
-    if (pres_disabled || seat_paused || ppm_path[0] || !atomic_ok) {
-        return;
-    }
-    int stuck = pres_pending >= 0;
-    for (int h = 0; h < X12_GPU_HEADS && !stuck; h++) {
-        stuck = pres_head_pending[h] >= 0;
-    }
-    if (!stuck) {
-        pres_stuck_since_ns = 0;
-        return;
-    }
-    int64_t now = (int64_t)now_ns();
-    if (!pres_stuck_since_ns) {
-        pres_stuck_since_ns = now;
-        return;
-    }
-    if (now - pres_stuck_since_ns < 10000000000ll) {
-        return;
-    }
-    pres_disabled = 1;
-    pres_stuck_since_ns = 0;
-    // the wedged slots are gone with the verdict, the readback present
-    // owns the screen from here on
-    pres_pending = -1;
-    for (int h = 0; h < X12_GPU_HEADS; h++) {
-        pres_head_pending[h] = -1;
-    }
-    fprintf(stderr, "kms: gbm flip never landed in 10 s, "
-                    "the session falls back to the readback present\n");
-    x12_comp_full_damage();
-}
-
 static void so_free(struct so_fb *b) {
     if (b->fb_id) {
         drmModeRmFB(card_fd, b->fb_id);
@@ -587,10 +563,16 @@ static int mode_millihz(const drmModeModeInfo *m) {
                  ((uint64_t)m->htotal * m->vtotal));
 }
 
-// Keep the initial resolution, changing refresh only for requested profiles.
+static drmModeModeInfo preferred_mode(const drmModeConnector *conn) {
+    for (int i = 0; i < conn->count_modes; ++i)
+        if (conn->modes[i].type & DRM_MODE_TYPE_PREFERRED) return conn->modes[i];
+    return conn->modes[0];
+}
+
+// Keep the preferred resolution, changing refresh only for requested profiles.
 static drmModeModeInfo fastest_mode(const drmModeConnector *conn) {
-    drmModeModeInfo best = conn->modes[0];
-    for (int i = 1; i < conn->count_modes; ++i) {
+    drmModeModeInfo best = preferred_mode(conn);
+    for (int i = 0; i < conn->count_modes; ++i) {
         const drmModeModeInfo *m = &conn->modes[i];
         if (m->hdisplay != best.hdisplay || m->vdisplay != best.vdisplay ||
             (m->flags & (DRM_MODE_FLAG_INTERLACE | DRM_MODE_FLAG_DBLSCAN)) ||
@@ -700,6 +682,9 @@ static void out_take_down(struct output *o) {
     cursor_reset();
     vrr_restore(o);
     int oi = (int)(o - outs);
+    if (hdr_wanted) {
+        hdr_clear_slot(oi);
+    }
     uint64_t ts = now_ns();
     // scanout buffers riding this head never land now, their sessions
     // get the replacement credit instead of a lost buffer
@@ -718,11 +703,7 @@ static void out_take_down(struct output *o) {
     }
     o->front = 0;
     o->pending = -1;
-    for (int s = 0; s < 2*X12_GPU_HEADS; s++) pres_tested[s] = 0;
-    if (oi >= 0 && oi < X12_GPU_HEADS) {
-        pres_head_pending[oi] = pres_head_front[oi] = -1;
-        pres_head_tag[oi].slot = -1;
-    }
+    pres_tested[0] = pres_tested[1] = 0;
     o->live = 0;
     fprintf(stderr, "kms backend: output %d (%s) down\n", oi, o->name);
     push_out_event(X12_OUTPUT_REMOVED, oi);
@@ -740,7 +721,7 @@ static int out_rearm(int oi) {
         }
         return 0;
     }
-    drmModeModeInfo fallback = conn->modes[0];
+    drmModeModeInfo fallback = preferred_mode(conn);
     const char *hz = getenv("X12_REFRESH");
     o->mode = hz && !strcmp(hz, "max") ? fastest_mode(conn) : fallback;
     drmModeFreeConnector(conn);
@@ -768,6 +749,9 @@ static int out_rearm(int oi) {
     o->live = 1;
     o->disabled = 0;
     vrr_start(o);
+    if (hdr_wanted) {
+        hdr_arm();
+    }
     fprintf(stderr, "kms backend: output %d (%s) back\n", oi, o->name);
     push_out_event(X12_OUTPUT_ADDED, oi);
     return 1;
@@ -780,14 +764,11 @@ static void kms_seat_pause(void *ud) {
     (void)ud;
     cursor_reset();
     for (int i = 0; i < n_out_slots; i++) vrr_restore(&outs[i]);
+    hdr_disarm();
     seat_paused = 1;
     pres_pending = pres_front = -1;
     pres_evq_n = 0;
     pres_tag.mask = 0;
-    for (int h = 0; h < X12_GPU_HEADS; h++) {
-        pres_head_pending[h] = pres_head_front[h] = -1;
-        pres_head_tag[h].slot = -1;
-    }
     for (int i = 0; i < 2*X12_GPU_HEADS; ++i) {
         if (pres_fb[i]) {
             drmModeRmFB(card_fd, pres_fb[i]);
@@ -855,10 +836,6 @@ static void kms_seat_resume(void *ud, int fd) {
     (void)ud;
     card_fd = fd;
     failed_generation = 0;
-    // a fresh drm master deserves a fresh gbm attempt, the watchdog
-    // verdict belonged to the old master
-    pres_disabled = 0;
-    pres_stuck_since_ns = 0;
     drmSetClientCap(card_fd, DRM_CLIENT_CAP_UNIVERSAL_PLANES, 1);
     atomic_ok = drmSetClientCap(card_fd, DRM_CLIENT_CAP_ATOMIC, 1) == 0;
     probe_crtc_events();
@@ -872,6 +849,7 @@ static void kms_seat_resume(void *ud, int fd) {
     repaint_after_resume = 1;
     // cables may have moved while the vt was dark
     recheck_connectors();
+    if (hdr_wanted) hdr_arm();
 }
 
 // claims a free slot for one connected connector and arms its chain.
@@ -985,7 +963,7 @@ static int kms_modifier_supported(uint32_t format, uint64_t modifier) {
 // dropped right after the wrap so only the fb keeps the buffer alive
 static int pres_import(const struct x12_gpu_frame *frame, int head) {
     const struct x12_gpu_frame *f=frame->heads ? &frame->heads[head] : frame;
-    int slot=frame->heads ? 2*head + f->slot : frame->slot;
+    int slot=frame->slot + (frame->heads ? 2*head : 0);
     if (pres_fb[slot] && pres_generation[slot] == frame->generation) {
         return 1;
     }
@@ -1017,7 +995,7 @@ static int pres_import(const struct x12_gpu_frame *frame, int head) {
     if (rc != 0) {
         return 0;
     }
-    pres_tested[slot] = 0;
+    pres_tested[frame->slot] = 0;
     pres_fb[slot] = fb;
     pres_generation[slot] = frame->generation;
     return 1;
@@ -1046,8 +1024,7 @@ static int out_busy(const struct output *o);
 static void out_wait(struct output *o);
 
 static int kms_gpu_slot_ready(int slot, uint64_t generation) {
-    if (pres_disabled || failed_generation == generation || seat_paused ||
-        !atomic_ok || ppm_path[0]) {
+    if (hdr_active() || failed_generation == generation || seat_paused || !atomic_ok || ppm_path[0]) {
         return 0;
     }
     pres_wait();
@@ -1077,153 +1054,13 @@ static int kms_gpu_slot_ready(int slot, uint64_t generation) {
     return 1;
 }
 
-// split present: one commit per head, every monitor flips at its own
-// vblank. a head mid flip is skipped, its next frame rides the pass
-// after its flip lands. each head owns a buffer pair, so the slots the
-// compositor folds into are never the buffer a head still scans
-static int present_heads(const struct x12_gpu_frame *frame) {
-    if (failed_generation == frame->generation) {
-        return 0;
-    }
-    int armed = 0;
-    for (int h = 0; h < X12_GPU_HEADS; h++) {
-        const struct x12_gpu_frame *t = &frame->heads[h];
-        if (!t->width || t->slot < 0 || t->slot > 1) {
-            continue;
-        }
-        if (pres_head_pending[h] >= 0) {
-            continue;
-        }
-        if (h >= n_out_slots) {
-            continue;
-        }
-        struct output *o = &outs[h];
-        if (!output_active(o) || !o->plane_id || !o->crtc_id || !pl_props.fb_id ||
-            t->dmabuf_fd < 0 ||
-            t->origin_x != o->x || t->origin_y != o->y ||
-            t->width != o->mode.hdisplay || t->height != o->mode.vdisplay) {
-            continue;
-        }
-        if (!pres_import(frame, h)) {
-            fprintf(stderr, "kms: GBM import failed on %s, using readback\n", o->name);
-            failed_generation = frame->generation;
-            return armed;
-        }
-        drmModeAtomicReqPtr rq = drmModeAtomicAlloc();
-        if (!rq) {
-            return armed;
-        }
-        if (frame->fence_fd >= 0 && (!o->in_fence ||
-            drmModeAtomicAddProperty(rq, o->plane_id, o->in_fence, frame->fence_fd) < 0)) {
-            drmModeAtomicFree(rq);
-            return armed;
-        }
-        uint32_t ids[] = {pl_props.fb_id, pl_props.src_x, pl_props.src_y,
-                          pl_props.src_w, pl_props.src_h, pl_props.crtc_id};
-        uint32_t fb_id = pres_fb[2*h + t->slot];
-        if (!pres_tested[2*h + t->slot])
-            fprintf(stderr, "kms: %s fb=%u plane=%u source=%d,%d size=%ux%u\n",
-                    o->name, fb_id, o->plane_id, 0, 0,
-                    o->mode.hdisplay, o->mode.vdisplay);
-        uint64_t values[] = {fb_id, 0, 0,
-                             (uint64_t)o->mode.hdisplay << 16,
-                             (uint64_t)o->mode.vdisplay << 16, o->crtc_id};
-        int built = 1;
-        for (size_t k = 0; k < sizeof ids / sizeof ids[0]; ++k) {
-            if (!ids[k] || drmModeAtomicAddProperty(rq, o->plane_id,
-                                                    ids[k], values[k]) < 0) {
-                built = 0;
-                break;
-            }
-        }
-        if (!built) {
-            drmModeAtomicFree(rq);
-            return armed;
-        }
-        if (!pres_tested[2*h + t->slot]) {
-            if (drmModeAtomicCommit(card_fd, rq, DRM_MODE_ATOMIC_TEST_ONLY, NULL)) {
-                int error = errno;
-                drmModeAtomicFree(rq);
-                if (error != EBUSY && error != EINTR) {
-                    failed_generation = frame->generation;
-                    fprintf(stderr, "kms: GBM TEST_ONLY failed on %s (%s), using readback\n",
-                            o->name, strerror(error));
-                }
-                return armed;
-            }
-            pres_tested[2*h + t->slot] = 1;
-        }
-        pres_head_tag[h].magic = FLIP_MAGIC_PRES;
-        pres_head_tag[h].slot = t->slot;
-        pres_head_tag[h].head = h;
-        // Odd cookies distinguish GBM commits from aligned legacy
-        // pointers, the value itself names the head and the slot.
-        pres_head_tag[h].cookie = (pres_cookie += 2u) | 1u;
-        int rc = drmModeAtomicCommit(card_fd, rq,
-                                     DRM_MODE_PAGE_FLIP_EVENT |
-                                         DRM_MODE_ATOMIC_NONBLOCK,
-                                     (void *)pres_head_tag[h].cookie);
-        int commit_error = errno;
-        drmModeAtomicFree(rq);
-        if (rc != 0) {
-            errno = commit_error;
-            if (errno != EBUSY && errno != EINTR) {
-                fprintf(stderr, "kms backend: atomic commit rejected on %s (%s), using readback\n",
-                        o->name, strerror(errno));
-                failed_generation = frame->generation;
-                return armed;
-            }
-            continue;
-        }
-        pres_head_pending[h] = t->slot;
-        if (frame->presented_heads) *frame->presented_heads |= 1u << h;
-        armed++;
-    }
-    if (armed) {
-        static int logged_fence;
-        if (!logged_fence && frame->fence_fd >= 0) {
-            fprintf(stderr, "kms backend: native fence -> IN_FENCE_FD\n");
-            logged_fence = 1;
-        }
-    }
-    return armed;
-}
-
-// split present: the slot head may fold into right now, 0 while the
-// head still scans or flips. called per head before the fold
-static int kms_gpu_head_ready(int head, int *slot) {
-    if (head < 0 || head >= X12_GPU_HEADS || head >= n_out_slots ||
-        seat_paused || pres_disabled || !atomic_ok || ppm_path[0]) {
-        return 0;
-    }
-    struct output *o = &outs[head];
-    if (!output_active(o) || !o->plane_id || !pl_props.fb_id) {
-        return 0;
-    }
-    // the main loop drains flip events every round, a landing that
-    // arrived after the last pump clears on the next pass
-    if (pres_head_pending[head] >= 0) {
-        return 0;
-    }
-    if (slot) {
-        *slot = pres_head_front[head] < 0 ? 0 : 1 - pres_head_front[head];
-    }
-    return 1;
-}
-
 // Move all live heads together. Otherwise an unchanged head could still
 // scan out the BO being reused by the next frame.
 static int kms_present_gpu(const struct x12_gpu_frame *frame,
                            const struct x12_rect *rects, int n_rects) {
     (void)rects;
     (void)n_rects;
-    if (seat_paused || pres_disabled || !atomic_ok || !frame) {
-        return 0;
-    }
-    if (frame->heads) {
-        return present_heads(frame);
-    }
-    if (frame->slot < 0 || frame->slot > 1) {
+    if (seat_paused || !atomic_ok || !frame || frame->slot < 0 || frame->slot > 1) {
         return 0;
     }
     if (pres_pending >= 0) {
@@ -1401,7 +1238,7 @@ static int output_bring_up(drmModeRes *res, uint32_t conn_id) {
     if (o->plane_id) {
         cache_plane_props(o->plane_id);
     }
-    drmModeModeInfo fallback = conn->modes[0];
+    drmModeModeInfo fallback = preferred_mode(conn);
     const char *hz = getenv("X12_REFRESH");
     o->mode = hz && !strcmp(hz, "max") ? fastest_mode(conn) : fallback;
     o->mm_w = conn->mmWidth;
@@ -1453,7 +1290,7 @@ static int output_bring_up(drmModeRes *res, uint32_t conn_id) {
     if (n_used_crtcs < (int)(sizeof used_crtcs / sizeof used_crtcs[0])) {
         used_crtcs[n_used_crtcs++] = crtc_id;
     }
-    for (int s = 0; s < 2*X12_GPU_HEADS; s++) pres_tested[s] = 0;
+    pres_tested[0] = pres_tested[1] = 0;
     o->live = 1;
     fprintf(stderr, "kms backend: live %s %ux%u at %d mHz x=%d\n",
             o->name, w, h, (int)mode_millihz(&o->mode), x);
@@ -1489,36 +1326,6 @@ static void handle_flip(unsigned int crtc, int fd, unsigned int seq, unsigned in
     }
     struct so_fb *probe = user;
     if ((uintptr_t)user & 1u) {
-        // split commits carry their own tag per head, the cookie value
-        // names the head and the slot that just landed
-        for (int h = 0; h < X12_GPU_HEADS; h++) {
-            struct pres_head_tag *ht = &pres_head_tag[h];
-            if ((uintptr_t)user != ht->cookie || ht->slot < 0 ||
-                pres_head_pending[h] != ht->slot) {
-                continue;
-            }
-            if (crtc && h < X12_OUT_MAX && outs[h].crtc_id &&
-                outs[h].crtc_id != crtc) {
-                continue;
-            }
-            int head = ht->head;
-            int slot = ht->slot;
-            pres_head_pending[h] = -1;
-            pres_head_front[h] = slot;
-            ht->slot = -1;
-            if (head >= 0 && head < X12_OUT_MAX) {
-                if (pres_evq_n < (int)(sizeof pres_evq / sizeof pres_evq[0]))
-                    pres_evq[pres_evq_n++] = (struct x12_present_event){
-                        .slot=slot, .out=head, .ts=ts};
-                if (outs[head].live && so_front[head]) {
-                    push_event(X12_SCANOUT_REPLACED, so_front[head]->cookie, ts, head);
-                    so_free(so_front[head]);
-                    so_front[head] = NULL;
-                }
-            }
-            flip_landed("GBM, head");
-            return;
-        }
         struct pres_tag *pt = &pres_tag;
         if ((uintptr_t)user != pt->cookie || pres_pending < 0 || !pt->mask) return;
         // libdrm v2 callbacks lack a CRTC id. Only unambiguous single
@@ -1621,18 +1428,8 @@ static int out_busy(const struct output *o) {
 // Keep polling input, logind and the DRM fd while waiting.
 static int kms_frame_wait_ms(void) {
     int busy = pres_pending >= 0;
-    // split present: the composition only stalls when every head is mid
-    // flip, a single slow monitor must not pace the others
-    if (!busy && !seat_paused) {
-        int active = 0, pending = 0, dumb_busy = 0;
-        for (int i = 0; i < n_out_slots; i++) {
-            if (!output_active(&outs[i])) continue;
-            active++;
-            if (i < X12_GPU_HEADS && pres_head_pending[i] >= 0) pending++;
-            if (out_busy(&outs[i])) dumb_busy++;
-        }
-        busy = (active && pending == active) || (active && dumb_busy == active);
-    }
+    for (int i = 0; i < n_out_slots && !busy; i++)
+        busy = output_active(&outs[i]) && out_busy(&outs[i]);
     if (seat_paused || !busy) {
         waiting_since = 0;
         return 0;
@@ -1643,6 +1440,9 @@ static int kms_frame_wait_ms(void) {
         fprintf(stderr, "kms: no flip completion for 1s, pending GBM slot=%d\n", pres_pending);
         flip_slow = 1;
     }
+    uint64_t elapsed = now - waiting_since;
+    if (elapsed >= 5000000000ull) return 1000;
+    if (elapsed >= 1000000000ull) return 500;
     return 100;
 }
 
@@ -1663,11 +1463,6 @@ static void out_wait(struct output *o) {
 
 static int kms_init(int argc, char **argv) {
     const char *node = NULL;
-    // zero would read as "slot 0 in flight", the idle mark is -1
-    for (int h = 0; h < X12_GPU_HEADS; h++) {
-        pres_head_pending[h] = pres_head_front[h] = -1;
-        pres_head_tag[h].slot = -1;
-    }
     memset(&fps, 0, sizeof fps);
     fps.enabled = 1;
     for (int i = 1; i < argc; i++) {
@@ -1891,10 +1686,6 @@ static void kms_destroy(void) {
         }
     }
     pres_front = pres_pending = -1;
-    for (int h = 0; h < X12_GPU_HEADS; h++) {
-        pres_head_pending[h] = pres_head_front[h] = -1;
-        pres_head_tag[h].slot = -1;
-    }
     x12_seat_close(seat);
     seat = NULL;
     card_fd = -1;
@@ -1948,7 +1739,10 @@ static size_t copy_slot(struct output *o, int idx, const uint32_t *fb, uint32_t 
     size_t total = bytes * (b->bottom - b->top);
     for (uint32_t y = b->top; y < b->bottom; ++y) {
         const uint32_t *src = fb + ((size_t)o->y + y) * cw + o->x + b->left;
-        memcpy((uint8_t *)b->map + (size_t)y * b->pitch + b->left * 4, src, bytes);
+        uint32_t *dst=(uint32_t *)((uint8_t *)b->map + (size_t)y*b->pitch) + b->left;
+        if (hdr_blob[o-outs]) {
+            for (size_t x=0;x<bytes/4;x++) dst[x]=hdr10_pixel(&hdr_lut,src[x]);
+        } else memcpy(dst,src,bytes);
     }
     b->left = b->top = b->right = b->bottom = 0;
     return total;
@@ -2001,6 +1795,34 @@ static void kms_present(const uint32_t *fb, const struct x12_rect *rects,
         write_ppm(ppm_path, fb, cw, ch);
 
     }
+}
+
+// Single-output, 1:1, opaque native PQ frame. Both buffers are marked
+// dirty so the first subsequent composed frame cannot expose old content.
+static int kms_present_pq(const struct x12_bufref *src) {
+    if (seat_paused || ppm_path[0] || pres_pending >= 0 || !src->pixels ||
+        src->format != X12_FORMAT_PQ10) return 0;
+    struct output *head = NULL;
+    for (int i=0;i<n_out_slots;i++) {
+        struct output *o=&outs[i];
+        if (!output_active(o)) continue;
+        if (head || !hdr_blob[i] || o->x || o->y || out_busy(o) ||
+            src->width!=o->mode.hdisplay || src->height!=o->mode.vdisplay) return 0;
+        head=o;
+    }
+    if (!head) return 0;
+    int back=1-head->front;
+    struct dumb_bo *b=&head->slot[back];
+    if (!b->map) return 0;
+    struct x12_rect all={0,0,src->width,src->height};
+    mark_output(head,&all,1);
+    for (uint32_t y=0;y<src->height;y++)
+        memcpy((uint8_t *)b->map+(size_t)y*b->pitch,
+               src->pixels+(size_t)y*src->stride,(size_t)src->width*4);
+    if (drmModePageFlip(card_fd,head->crtc_id,b->fb_id,DRM_MODE_PAGE_FLIP_EVENT,head))
+        return 0;
+    head->pending=back;
+    return 1;
 }
 
 static int kms_output_count(void) {
@@ -2134,7 +1956,7 @@ static int kms_configure_output(const struct x12_monitor_request *req) {
     } else {
         struct dumb_bo buffers[2] = {0};
         for (int i = 0; enable && i < 2; i++) {
-            if (dumb_alloc(card_fd, &buffers[i], want.width, want.height)) goto failed;
+            if (dumb_format(card_fd, &buffers[i], want.width, want.height, !!hdr_blob[req->output])) goto failed;
             fill_black(&buffers[i], want.width, want.height);
         }
         cursor_reset();
@@ -2152,8 +1974,10 @@ static int kms_configure_output(const struct x12_monitor_request *req) {
         }
         o->front = 0;
         o->disabled = !enable;
+        if (!enable) hdr_clear_slot(req->output);
         if (enable) {
             o->mode = next;
+            if (hdr_wanted) hdr_arm();
             vrr_start(o);
         }
         goto changed;
@@ -2364,6 +2188,9 @@ static void recheck_connectors(void) {
             fprintf(stderr, "kms backend: output %d (%s) appeared\n", idx,
                     outs[idx].name);
             push_out_event(X12_OUTPUT_ADDED, idx);
+            if (hdr_wanted) {
+                hdr_arm();
+            }
         }
     }
     drmModeFreeResources(res);
@@ -2371,9 +2198,11 @@ static void recheck_connectors(void) {
 
 static void drain_udev(void) {
     if (!udev_mon) {
-        // no monitor, the connectors are polled every so often instead
-        static int counter;
-        if (++counter % 50 == 0) {
+        // Bound the fallback polling rate independently of frame rate.
+        static uint64_t next_poll;
+        uint64_t now = now_ns();
+        if (!next_poll || now >= next_poll) {
+            next_poll = now + 500000000ull;
             recheck_connectors();
         }
         return;
@@ -2418,10 +2247,6 @@ static void kms_pump(void) {
     // cable moves arrive on the udev monitor next to them
     drain_flip_events();
     drain_udev();
-    // a flip the kernel never confirmed wedges the gbm slots, the
-    // watchdog retires the path before the session paints into a
-    // canvas nobody shows
-    pres_watchdog();
 }
 
 static int kms_repaint(void) {
@@ -2464,7 +2289,7 @@ static int kms_scanout(const struct x12_scanout_req *req) {
         // what a dark vt wants
         return 0;
     }
-    if (ppm_path[0] || getenv("X12_NO_SCANOUT") || !req || req->dmabuf_fd < 0) {
+    if (hdr_active() || ppm_path[0] || getenv("X12_NO_SCANOUT") || !req || req->dmabuf_fd < 0) {
         return 0;
     }
     if (req->out < 0 || req->out >= n_out_slots || !output_active(&outs[req->out])) {
@@ -2553,10 +2378,11 @@ const struct x12_backend_ops x12_backend_kms = {
     .get_size = kms_get_size,
     .repaint_requested = kms_repaint,
     .present = kms_present,
+    .hdr_active = hdr_active,
+    .present_pq = kms_present_pq,
     .render_node = kms_render_node,
     .frame_wait_ms = kms_frame_wait_ms,
     .gpu_slot_ready = kms_gpu_slot_ready,
-    .gpu_head_ready = kms_gpu_head_ready,
     .modifier_supported = kms_modifier_supported,
     .can_fence = kms_can_fence,
     .cursor = kms_cursor,

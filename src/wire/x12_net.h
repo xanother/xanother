@@ -40,11 +40,12 @@ int x12_net_parse(const char *spec, struct x12_net_addr *out);
 // goes to stderr
 int x12_net_listen(const struct x12_net_addr *a, void **tls_ctx_out);
 
-// wraps an accepted fd: for tls runs the handshake and returns the
-// connection object, otherwise returns NULL and the fd stands as is.
-// a NULL result on a tls address means the handshake failed
+// Wrap an accepted fd. TLS handshake is advanced separately by the poll loop.
 int x12_net_accept(void *tls_ctx, const struct x12_net_addr *a, int fd,
                    void **tls_out);
+// Returns 1 when complete, 0 when waiting, -1 on failure. On a wait,
+// *events specifies POLLIN or POLLOUT for the next poll.
+int x12_net_handshake(void *tls, short *events);
 
 // dialer side: a connected fd, plus the tls connection object through
 // tls_out on tls addresses. -1 on error
@@ -75,12 +76,12 @@ size_t x12_net_wrap(int net, uint8_t *dst, size_t dstcap,
 
 // peels every complete envelope from src into dst and slides the
 // partial remainder down. a raw_len outside the frame limits is a
-// framing violation and returns -1
+// framing violation and returns -1. On error, already-peeled frames remain
+// in dst and src has not been advanced; the caller must discard the stream.
 int x12_net_peel(uint8_t *src, size_t *src_len,
                  uint8_t *dst, size_t *dst_len, size_t dstcap);
 
-// flips a socket to nonblocking io. the tls handshake runs before
-// this, afterwards the poll loop owns all the pacing
+// Flips a socket to nonblocking io for the server poll loop.
 void x12_net_set_nonblock(int fd);
 
 // releases a tls connection object, NULL is fine

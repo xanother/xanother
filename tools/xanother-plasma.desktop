@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=X12 (Plasma, GPU)
+Comment=Plasma on X12 with GPU rendering and direct DRM/KMS output
+Comment[ru]=Plasma через X12 с рендерингом на GPU и выводом DRM/KMS
+Exec=/usr/local/libexec/xanother-x12/x12-session --gdm --desktop plasma
+TryExec=/usr/local/libexec/xanother-x12/x12-session

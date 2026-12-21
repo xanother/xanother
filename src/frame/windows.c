@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 #include "windows.h"
+#include "x12_protocol.h"
 
 #include <string.h>
 
@@ -70,7 +71,17 @@ int x12_windows_add(struct x12_conn *c, uint32_t surface_id,
     if (n_views >= X12_MAX_VIEWS) {
         return -1;
     }
-    struct x12_winview *v = &views[n_views];
+    int index = n_views;
+    if (!is_popup) {
+        for (int i = 0; i < n_views; ++i) {
+            if (views[i].is_popup) { index = i; break; }
+        }
+        if (index < n_views)
+            memmove(&views[index + 1], &views[index],
+                    (size_t)(n_views - index) * sizeof views[0]);
+    }
+    struct x12_winview *v = &views[index];
+    memset(v, 0, sizeof *v);
     v->used = 1;
     v->client = c;
     v->surface_id = surface_id;
@@ -82,7 +93,8 @@ int x12_windows_add(struct x12_conn *c, uint32_t surface_id,
     v->nat_h = h;
     v->is_popup = is_popup;
     mark_dirty();
-    return n_views++;
+    n_views++;
+    return index;
 }
 
 int x12_windows_find(struct x12_conn *c, uint32_t surface_id) {
@@ -101,9 +113,9 @@ int x12_windows_top_at(int32_t x, int32_t y) {
         if (!v->used) {
             continue;
         }
-        if (x >= v->x && y >= v->y &&
-            (uint32_t)(x - v->x) < v->width &&
-            (uint32_t)(y - v->y) < v->height) {
+        int64_t dx = (int64_t)x - v->x;
+        int64_t dy = (int64_t)y - v->y;
+        if (dx >= 0 && dy >= 0 && dx < v->width && dy < v->height) {
             return i;
         }
     }
@@ -178,23 +190,17 @@ void x12_windows_update(int idx, int32_t x, int32_t y, uint32_t w,
 }
 
 void x12_windows_place_toplevel(int32_t *x, int32_t *y) {
-    int toplevels = 0;
-    for (int i = 0; i < n_views; i++) {
-        if (views[i].used && !views[i].is_popup) {
-            toplevels++;
-        }
+    // Reuse a vacant cascade position after a window is removed.
+    for (int slot = 0; slot <= X12_MAX_VIEWS; ++slot) {
+        int32_t p = TOPLEVEL_ORIGIN + TOPLEVEL_STRIDE * slot;
+        if ((out_w && (uint64_t)p + 32 > out_w) ||
+            (out_h && (uint64_t)p + 32 > out_h)) break;
+        int occupied = 0;
+        for (int i = 0; i < n_views; ++i)
+            if (!views[i].is_popup && views[i].x == p && views[i].y == p) occupied = 1;
+        if (!occupied) { *x = p; *y = p; return; }
     }
-    int32_t px = TOPLEVEL_ORIGIN + TOPLEVEL_STRIDE * toplevels;
-    int32_t py = TOPLEVEL_ORIGIN + TOPLEVEL_STRIDE * toplevels;
-    // clamp keeps the title area on screen even for large window counts
-    if (out_w && px + 32 > (int32_t)out_w) {
-        px = TOPLEVEL_ORIGIN;
-    }
-    if (out_h && py + 32 > (int32_t)out_h) {
-        py = TOPLEVEL_ORIGIN;
-    }
-    *x = px;
-    *y = py;
+    *x = *y = TOPLEVEL_ORIGIN;
 }
 
 void x12_windows_place_fullscreen(int idx, int on, int32_t ox, int32_t oy) {
@@ -223,37 +229,37 @@ void x12_windows_place_popup(int32_t rect_x, int32_t rect_y,
                              const struct x12_winview *parent,
                              int32_t *x, int32_t *y) {
     // anchor point on the anchor rect, parent local coordinates
-    int32_t ax = rect_x;
-    int32_t ay = rect_y;
-    if (anchor == 5) {        // right
-        ax += (int32_t)rect_w;
-    } else if (anchor == 4) { // left
+    int64_t ax = rect_x;
+    int64_t ay = rect_y;
+    if (anchor == X12_POSITIONER_ANCHOR_KIND_RIGHT) {
+        ax += (int64_t)rect_w;
+    } else if (anchor == X12_POSITIONER_ANCHOR_KIND_LEFT) {
         ax += 0;
-    } else if (anchor == 3) { // bottom
-        ay += (int32_t)rect_h;
-        ax += (int32_t)(rect_w / 2);
-    } else if (anchor == 2) { // top
-        ax += (int32_t)(rect_w / 2);
+    } else if (anchor == X12_POSITIONER_ANCHOR_KIND_BOTTOM) {
+        ay += (int64_t)rect_h;
+        ax += (int64_t)(rect_w / 2);
+    } else if (anchor == X12_POSITIONER_ANCHOR_KIND_TOP) {
+        ax += (int64_t)(rect_w / 2);
     } else {                  // center or none
-        ax += (int32_t)(rect_w / 2);
-        ay += (int32_t)(rect_h / 2);
+        ax += (int64_t)(rect_w / 2);
+        ay += (int64_t)(rect_h / 2);
     }
     // gravity names the direction the popup expands toward
-    int32_t px = ax;
-    int32_t py = ay;
-    if (gravity == 5) {       // expands right, origin at the anchor
+    int64_t px = ax;
+    int64_t py = ay;
+    if (gravity == X12_POSITIONER_ANCHOR_KIND_RIGHT) {
         px = ax;
-    } else if (gravity == 4) { // expands left
-        px = ax - (int32_t)pop_w;
-    } else if (gravity == 3) { // expands downward
+    } else if (gravity == X12_POSITIONER_ANCHOR_KIND_LEFT) {
+        px = ax - (int64_t)pop_w;
+    } else if (gravity == X12_POSITIONER_ANCHOR_KIND_BOTTOM) {
         py = ay;
-        px = ax - (int32_t)(pop_w / 2);
-    } else if (gravity == 2) { // expands upward
-        py = ay - (int32_t)pop_h;
-        px = ax - (int32_t)(pop_w / 2);
+        px = ax - (int64_t)(pop_w / 2);
+    } else if (gravity == X12_POSITIONER_ANCHOR_KIND_TOP) {
+        py = ay - (int64_t)pop_h;
+        px = ax - (int64_t)(pop_w / 2);
     } else {
-        px = ax - (int32_t)(pop_w / 2);
-        py = ay - (int32_t)(pop_h / 2);
+        px = ax - (int64_t)(pop_w / 2);
+        py = ay - (int64_t)(pop_h / 2);
     }
     px += off_x;
     py += off_y;
@@ -261,11 +267,11 @@ void x12_windows_place_popup(int32_t rect_x, int32_t rect_y,
     px += parent->x;
     py += parent->y;
     // clamp into the output so menus never render off screen
-    if (out_w && px + (int32_t)pop_w > (int32_t)out_w) {
-        px = (int32_t)out_w - (int32_t)pop_w;
+    if (out_w && px + (int64_t)pop_w > (int64_t)out_w) {
+        px = (int64_t)out_w - (int64_t)pop_w;
     }
-    if (out_h && py + (int32_t)pop_h > (int32_t)out_h) {
-        py = (int32_t)out_h - (int32_t)pop_h;
+    if (out_h && py + (int64_t)pop_h > (int64_t)out_h) {
+        py = (int64_t)out_h - (int64_t)pop_h;
     }
     if (px < 0) {
         px = 0;
@@ -273,6 +279,9 @@ void x12_windows_place_popup(int32_t rect_x, int32_t rect_y,
     if (py < 0) {
         py = 0;
     }
-    *x = px;
-    *y = py;
+    // No output may be configured yet. Keep the public int32 coordinates representable.
+    if (px > INT32_MAX) px = INT32_MAX;
+    if (py > INT32_MAX) py = INT32_MAX;
+    *x = (int32_t)px;
+    *y = (int32_t)py;
 }

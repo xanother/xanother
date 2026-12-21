@@ -18,13 +18,12 @@ enum x12_monitor_command {
 };
 
 struct x12_monitor_request {
-    uint32_t serial, command, output;
+    uint32_t command, output;
     int32_t x, y;
     struct x12_monitor_mode mode;
 };
 
 struct x12_monitor_reply {
-    uint32_t serial;
     int32_t ok;
     uint32_t count;
     struct x12_monitor_mode modes[X12_MONITOR_MODES];

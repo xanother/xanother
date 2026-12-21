@@ -45,7 +45,8 @@ void x12_gpu_fill(const struct x12_rect *rects, int n_rects);
 // the blended frame becomes the destination of the next blend
 void x12_gpu_dst_commit(void);
 
-// reads the canvas out top down as exact argb bytes
+// Reads the canvas top down as exact ARGB bytes. The caller provides at
+// least (height - 1) * stride + width * 4 bytes, with stride >= width * 4.
 void x12_gpu_readback_rect(uint8_t *out, uint32_t stride, const struct x12_rect *rect);
 void x12_gpu_readback(uint8_t *out, uint32_t stride_bytes);
 
@@ -75,8 +76,6 @@ int x12_gpu_setup_checked(uint32_t w, uint32_t h, int fds[2],
 uint64_t x12_gpu_present_modifier(int idx);
 // Caller owns the native fence fd. -1 indicates synchronous completion.
 int x12_gpu_copy_fenced(int idx, int *fence);
-// per-head fold: slots[h] is the target slot of head h, -1 skips it
-int x12_gpu_copy_fenced_heads(const int *slots, struct x12_gpu_frame *drawn_heads, int *fence);
 void x12_gpu_finish(void);
 
 // allocates two linear scanout bos of the canvas size on the gbm device
@@ -92,7 +91,8 @@ int x12_gpu_present_setup(uint32_t w, uint32_t h, int fds[2],
 int x12_gpu_present_copy(int idx);
 uint32_t x12_gpu_present_format(int idx);
 
-// reads one present bo back through its texture, the diagnostic path
+// Reads one present BO through its texture; the buffer layout and capacity
+// are the same as for x12_gpu_readback above.
 int x12_gpu_present_readback(int idx, uint8_t *out, uint32_t stride_bytes);
 
 void x12_gpu_present_shutdown(void);

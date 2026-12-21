@@ -14,6 +14,7 @@
 #define X12_MAX_OBJECTS 64
 #define X12_MAX_FDS 16
 #define X12_MAX_ARGS 16
+#define X12_MAX_BAD_OPCODES 32
 #define X12_IO_BUF 65536
 
 // shm pool bytes mapped for one client at a time

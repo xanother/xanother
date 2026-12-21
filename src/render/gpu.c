@@ -191,6 +191,7 @@ static int canvas_ok;
 static uint32_t canvas_w, canvas_h;
 static GLuint prog, fill_prog, copy_prog, vao;
 static GLuint out_rb, dst_tex, src_tex;
+static int history_dirty;
 static GLint u_dma, u_imported;
 static GLint u_opaque, u_rect, u_origin, u_h;
 static GLint u_src_size, u_scale_f, u_view;
@@ -232,6 +233,7 @@ static const char *vert_src =
 // and the contract test would catch it immediately
 static const char *frag_src =
     "#version 300 es\n"
+    "precision highp int;\n"
     "precision highp usampler2D;\n"
     "precision highp float;\n"
     "uniform highp sampler2D u_dma;\n"
@@ -247,27 +249,37 @@ static const char *frag_src =
     "out uvec4 color;\n"
     "void main() {\n"
     "    ivec2 c = ivec2(int(gl_FragCoord.x), int(gl_FragCoord.y));\n"
-    "    uvec4 d = texelFetch(u_dst, c, 0);\n"
     "    // the canvas is top down, the frag coord bottom up\n"
     "    int yt = int(u_h) - 1 - c.y;\n"
     "    // the view rect bounds the blend like the cpu path clips it,\n"
     "    // everything outside keeps the old content\n"
     "    if (c.x < u_view.x || yt < u_view.y ||\n"
     "        c.x >= u_view.x + u_view.z || yt >= u_view.y + u_view.w) {\n"
-    "        color = d;\n"
+    "        color = texelFetch(u_dst, c, 0);\n"
     "        return;\n"
     "    }\n"
     "    ivec2 t = ivec2(float(c.x - u_origin.x) * u_scale,\n"
     "                    float(yt - u_origin.y) * u_scale);\n"
     "    if (t.x < 0 || t.y < 0 || t.x >= u_src_size.x ||\n"
     "        t.y >= u_src_size.y) {\n"
-    "        color = d;\n"
+    "        color = texelFetch(u_dst, c, 0);\n"
     "        return;\n"
     "    }\n"
     "    uvec4 s = u_imported != 0\n"
     "        ? uvec4(texelFetch(u_dma, t, 0).bgra * 255.0 + 0.5)\n"
     "        : texelFetch(u_src, t, 0);\n"
-    "    uint a = u_opaque == 1 ? 255u : s.a;\n"
+    "    if (u_opaque == 1) { color = uvec4(s.rgb,255u); return; }\n"
+    "    if (u_opaque == 2) {\n"
+    "        highp uint w=s.r|(s.g<<8u)|(s.b<<16u)|(s.a<<24u);\n"
+    "        vec3 v=pow(vec3(uvec3(w>>20u,w>>10u,w)&1023u)/1023.,vec3(32./2523.));\n"
+    "        v=10000.*pow(max(v-3424./4096.,0.)/(2413./128.-2392./128.*v),vec3(16384./2610.));\n"
+    "        v=mat3(1.66049,-.12455,-.01815,-.58764,1.1329,-.10058,-.07285,-.00835,1.11873)*v;\n"
+    "        v=clamp(v*1.1/(100.+max(0.,max(v.r,max(v.g,v.b)))),0.,1.);\n"
+    "        v=mix(1.055*pow(v,vec3(1./2.4))-.055,12.92*v,lessThanEqual(v,vec3(.0031308)));\n"
+    "        color=uvec4(uvec3(v.bgr*255.+.5),255u); return;\n"
+    "    }\n"
+    "    uvec4 d=texelFetch(u_dst,c,0);\n"
+    "    uint a = s.a;\n"
     "    uint inv = 255u - a;\n"
     "    uvec3 o = s.rgb + d.rgb * inv / 255u;\n"
     "    uint oa = a + d.a * inv / 255u;\n"
@@ -344,6 +356,8 @@ static GLuint make_program(const char *vs_src, const char *fs_src) {
 // headers this file was built against, the engine refuses to run rather
 // than calling a null pointer mid frame
 static int resolve_syms(void) {
+    // The server owns this GL context; the separate X11 bridge loads its
+    // own GL stack. Do not export these symbols to unrelated modules.
     lib_egl = dlopen("libEGL.so.1", RTLD_NOW | RTLD_LOCAL);
     lib_gl = dlopen("libGLESv2.so.2", RTLD_NOW | RTLD_LOCAL);
     if (!lib_egl || !lib_gl) {
@@ -738,12 +752,15 @@ struct dma_slot {
     ino_t ino;
     uint32_t w, h, stride, format;
     uint64_t modifier, used;
+    GLuint texture;
+    unsigned borrowers;
 };
 static struct dma_slot images[CACHE_SLOTS];
 static size_t dma_bytes;
 
 static void discard_image(struct dma_slot *s) {
     if (!s->image) return;
+    if (s->texture) p_glDeleteTextures(1, &s->texture);
     p_eglDestroyImage(dpy, s->image);
     close(s->fd);
     dma_bytes -= (size_t)s->stride * s->h;
@@ -808,6 +825,7 @@ int x12_gpu_canvas(uint32_t w, uint32_t h) {
     }
     canvas_ok = 0;
     (void)p_glGetError();
+    history_dirty = 0;
     canvas_w = w;
     canvas_h = h;
     src_w_cur = src_h_cur = 0;
@@ -931,7 +949,13 @@ uint32_t x12_gpu_import(const struct x12_bufref *ref) {
             }
         }
     }
-    EGLImageKHR img = hit ? hit->image : dma_image(ref->dmabuf_fd, ref->width,
+    // A Vulkan swapchain commonly cycles through the same DMA-BUFs.
+    // Keep the texture sibling alive along with its EGLImage.
+    if (hit) {
+        hit->borrowers++;
+        return hit->texture;
+    }
+    EGLImageKHR img = dma_image(ref->dmabuf_fd, ref->width,
                           ref->height, ref->format, ref->stride, ref->modifier);
     if (!img) return 0;
     GLuint tex = 0;
@@ -943,12 +967,11 @@ uint32_t x12_gpu_import(const struct x12_bufref *ref) {
     p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
     p_glEGLImageTargetTexture2DOES(GL_TEXTURE_2D, img);
     if (!tex || p_glGetError() != GL_NO_ERROR) {
-        if (hit) discard_image(hit);
-        else p_eglDestroyImage(dpy, img);
+        p_eglDestroyImage(dpy, img);
         if (tex) p_glDeleteTextures(1, &tex);
         return 0;
     }
-    if (!hit) {
+    {
         int fd = cacheable ? fcntl(ref->dmabuf_fd, F_DUPFD_CLOEXEC, 0) : -1;
         if (fd < 0) {
             p_eglDestroyImage(dpy, img);
@@ -959,13 +982,18 @@ uint32_t x12_gpu_import(const struct x12_bufref *ref) {
                 struct dma_slot *old = NULL;
                 for (int i = 0; i < CACHE_SLOTS; i++) {
                     if (!images[i].image) slot = &images[i];
-                    else if (!old || images[i].used < old->used) old = &images[i];
+                    else if (!images[i].borrowers && (!old || images[i].used < old->used)) old = &images[i];
                 }
                 if (slot && dma_bytes + bytes <= CACHE_LIMIT) break;
+                if (!old) {
+                    close(fd);
+                    p_eglDestroyImage(dpy, img);
+                    return tex; // transient texture, every eviction candidate is in use
+                }
                 discard_image(old);
             } while (1);
             *slot = (struct dma_slot){img, fd, st.st_dev, st.st_ino, ref->width,
-                     ref->height, ref->stride, ref->format, ref->modifier, ++cache_clock};
+                     ref->height, ref->stride, ref->format, ref->modifier, ++cache_clock, tex, 1};
             dma_bytes += bytes;
         }
     }
@@ -979,7 +1007,14 @@ uint32_t x12_gpu_import(const struct x12_bufref *ref) {
 }
 
 void x12_gpu_drop_import(uint32_t texture) {
-    if (texture) p_glDeleteTextures(1, &texture);
+    if (!texture) return;
+    for (int i = 0; i < CACHE_SLOTS; i++) {
+        if (images[i].texture == texture) {
+            if (images[i].borrowers) images[i].borrowers--;
+            return;
+        }
+    }
+    p_glDeleteTextures(1, &texture);
 }
 
 int x12_gpu_blend_cached(const struct x12_view *view, const struct x12_bufref *ref,
@@ -994,6 +1029,14 @@ int x12_gpu_draw_source(const struct x12_view *view, const struct x12_bufref *re
     if (!ready || !canvas_w || !view || (!imported && !ref->pixels) || !n_rects) return 0;
     if (!scale) scale = 256;
     uint32_t src_w = ref->width, src_h = ref->height;
+    // A complete opaque replacement never samples the previous image.
+    // Materialize the history only if a later blend or scanout needs it.
+    int replace = n_rects == 1 && scale == 256 && !view->x && !view->y &&
+                  view->w == canvas_w && view->h == canvas_h &&
+                  src_w == canvas_w && src_h == canvas_h &&
+                  !rects[0].x && !rects[0].y && rects[0].w == canvas_w &&
+                  rects[0].h == canvas_h && ref->format == X12_FORMAT_XRGB8888;
+    if (history_dirty && !replace) x12_gpu_dst_commit();
     p_glActiveTexture(GL_TEXTURE0);
     struct source_slot *slot = imported ? NULL : get_source(serial, src_w, src_h);
     GLuint texture = slot ? slot->texture : src_tex;
@@ -1066,7 +1109,8 @@ int x12_gpu_draw_source(const struct x12_view *view, const struct x12_bufref *re
     p_glActiveTexture(GL_TEXTURE2);
     p_glBindTexture(GL_TEXTURE_2D, imported);
     p_glUniform1i(u_imported, imported != 0);
-    p_glUniform1i(u_opaque, ref->format == X12_FORMAT_ARGB8888 ? 0 : 1);
+    p_glUniform1i(u_opaque, ref->format == X12_FORMAT_PQ10 ? 2 :
+                  ref->format == X12_FORMAT_ARGB8888 ? 0 : 1);
     p_glUniform2i(u_origin, view->x, view->y);
     p_glUniform2i(u_src_size, (int)src_w, (int)src_h);
     p_glUniform4i(u_view, view->x, view->y, (int)view->w, (int)view->h);
@@ -1078,7 +1122,8 @@ int x12_gpu_draw_source(const struct x12_view *view, const struct x12_bufref *re
                       (float)r->w * 2.0f / canvas_w,
                       (float)r->h * 2.0f / canvas_h);
         p_glDrawArrays(GL_TRIANGLE_FAN, 0, 4);
-        commit_rect(r);
+        if (replace) history_dirty = 1;
+        else commit_rect(r);
     }
     return 1;
 }
@@ -1091,6 +1136,7 @@ void x12_gpu_fill(const struct x12_rect *rects, int n_rects) {
     p_glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
                                 GL_RENDERBUFFER, out_rb);
     p_glViewport(0, 0, (GLsizei)canvas_w, (GLsizei)canvas_h);
+    if (history_dirty) x12_gpu_dst_commit();
     p_glUseProgram(fill_prog);
     for (int i = 0; i < n_rects; i++) {
         const struct x12_rect *r = &rects[i];
@@ -1104,6 +1150,7 @@ void x12_gpu_fill(const struct x12_rect *rects, int n_rects) {
 }
 
 void x12_gpu_dst_commit(void) {
+    history_dirty = 0;
     // the same format both sides, the copy rides the gpu; the sampler
     // of the destination lets go during the copy, a texture sampled and
     // written in one stream is undefined
@@ -1117,8 +1164,14 @@ void x12_gpu_dst_commit(void) {
                           (GLsizei)canvas_h);
 }
 
+static int readback_layout_ok(const uint8_t *out, uint32_t stride) {
+    uint64_t row = (uint64_t)canvas_w * 4;
+    return out && canvas_w && canvas_h && row <= stride &&
+        (uint64_t)(canvas_h - 1) * stride + row <= SIZE_MAX;
+}
+
 void x12_gpu_readback_rect(uint8_t *out, uint32_t stride, const struct x12_rect *rect) {
-    if (!ready || !canvas_w || !out || stride / 4 < canvas_w) return;
+    if (!ready || !rect || !readback_layout_ok(out, stride)) return;
     int64_t x1 = (int64_t)rect->x + rect->w, y1 = (int64_t)rect->y + rect->h;
     uint32_t x = rect->x < 0 ? 0 : (uint32_t)rect->x;
     uint32_t y = rect->y < 0 ? 0 : (uint32_t)rect->y;
@@ -1175,9 +1228,10 @@ static void unorm_draw(int swap, const struct x12_gpu_frame *tile) {
 }
 
 int x12_gpu_unorm_probe(uint8_t *out, uint32_t stride_bytes) {
-    if (!ready || !canvas_w) {
+    if (!ready || !readback_layout_ok(out, stride_bytes)) {
         return 0;
     }
+    if (history_dirty) x12_gpu_dst_commit();
     GLuint rb, fbo_probe;
     p_glGenRenderbuffers(1, &rb);
     p_glBindRenderbuffer(GL_RENDERBUFFER, rb);
@@ -1202,6 +1256,8 @@ int x12_gpu_unorm_probe(uint8_t *out, uint32_t stride_bytes) {
 static int allocate_slot(int b, uint32_t w, uint32_t h, uint32_t fmt,
                          int *export_fd, uint32_t *stride, x12_modifier_check supported) {
     struct x12_pres_bo *pb = &pres[b];
+    *export_fd = -1;
+    *stride = 0;
     uint32_t flags = GBM_BO_USE_SCANOUT | GBM_BO_USE_RENDERING;
     if (!supported) flags |= GBM_BO_USE_LINEAR;
     if (getenv("X12_GBM_DEBUG")) fprintf(stderr, "GBM: slot=%d fourcc=%08x flags=%x mode=%s\n", b, fmt, flags,
@@ -1220,7 +1276,7 @@ static int allocate_slot(int b, uint32_t w, uint32_t h, uint32_t fmt,
             p_gbm_bo_get_plane_count ? p_gbm_bo_get_plane_count(pb->bo) : -1,
             p_gbm_bo_get_offset ? p_gbm_bo_get_offset(pb->bo, 0) : 0,
             (unsigned long long)(p_gbm_bo_get_modifier ? p_gbm_bo_get_modifier(pb->bo) : IMPLICIT_MOD));
-    if (pb->format != fmt || pb->stride < 4 * w ||
+    if (pb->format != fmt || pb->stride < (uint64_t)4 * w ||
         (p_gbm_bo_get_plane_count && p_gbm_bo_get_plane_count(pb->bo) != 1) ||
         (p_gbm_bo_get_offset && p_gbm_bo_get_offset(pb->bo, 0) != 0)) {
         return 0;
@@ -1239,13 +1295,13 @@ static int allocate_slot(int b, uint32_t w, uint32_t h, uint32_t fmt,
         fprintf(stderr, "GBM: gbm_bo_get_fd failed\n");
         return 0;
     }
-    *export_fd = fd;
     EGLint (*egl_error)(void) = dlsym(lib_egl, "eglGetError");
     if (egl_error) (void)egl_error();
     pb->img = dma_image(fd, w, h, fmt, pb->stride, mod);
     if (pb->img == EGL_NO_IMAGE_KHR) {
         fprintf(stderr, "GBM: DMA-BUF import failed EGL=%04x modifiers_ext=%d\n",
                 egl_error ? egl_error() : 0, !!egl_ext("EGL_EXT_image_dma_buf_import_modifiers"));
+        close(fd);
         return 0;
     }
     (void)p_glGetError();
@@ -1262,8 +1318,10 @@ static int allocate_slot(int b, uint32_t w, uint32_t h, uint32_t fmt,
     if (err || status != GL_FRAMEBUFFER_COMPLETE || getenv("X12_GBM_DEBUG"))
         fprintf(stderr, "GBM: FBO=%04x GL=%04x\n", status, err);
     if (status != GL_FRAMEBUFFER_COMPLETE || err != GL_NO_ERROR) {
+        close(fd);
         return 0;
     }
+    *export_fd = fd;
     *stride = pb->stride;
     return 1;
 }
@@ -1405,6 +1463,7 @@ int x12_gpu_copy_fenced(int idx, int *fence) {
     if (fence) *fence = -1;
     if (!ready || (unsigned)idx > 1 || !canvas_w ||
         pres_w != canvas_w || pres_h != canvas_h) return 0;
+    if (history_dirty) x12_gpu_dst_commit();
     p_glBindFramebuffer(GL_FRAMEBUFFER, copy_fbo);
     for (int h=0; h<(split ? X12_GPU_HEADS : 1); h++) {
         const struct x12_gpu_frame *t=split ? &local[idx][h] : NULL;
@@ -1425,44 +1484,10 @@ int x12_gpu_copy_fenced(int idx, int *fence) {
     return 1;
 }
 
-// split present with a slot of its own per head: heads[h] < 0 skips the
-// head this pass, a monitor mid flip keeps scanning its frame while the
-// others fold into their free slots at their own refresh
-int x12_gpu_copy_fenced_heads(const int *slots, struct x12_gpu_frame *drawn_heads, int *fence) {
-    if (fence) *fence = -1;
-    memset(drawn_heads, 0, sizeof *drawn_heads * X12_GPU_HEADS);
-    if (!ready || !slots || !split || !canvas_w ||
-        pres_w != canvas_w || pres_h != canvas_h) return 0;
-    p_glBindFramebuffer(GL_FRAMEBUFFER, copy_fbo);
-    int drawn = 0;
-    for (int h=0; h<X12_GPU_HEADS; h++) {
-        int idx = slots[h];
-        if (idx < 0) continue;
-        if (idx > 1) return 0;
-        const struct x12_gpu_frame *t=&local[idx][h];
-        if (!t->width) continue;
-        struct x12_pres_bo *target=&pres[2*h+idx];
-        if (!target->bo) return 0;
-        p_glFramebufferTexture2D(GL_FRAMEBUFFER,GL_COLOR_ATTACHMENT0,
-                                 GL_TEXTURE_2D,target->tex,0);
-        unorm_draw(1,t);
-        drawn_heads[h] = *t;
-        drawn = 1;
-    }
-    if (!drawn) return 0;
-    // One fence after all draws covers every slice of this frame.
-    if (fence) *fence = native_fence();
-    if (!fence || *fence < 0) p_glFinish();
-    if (p_glGetError() != GL_NO_ERROR) {
-        if (fence && *fence >= 0) { close(*fence); *fence = -1; }
-        return 0;
-    }
-    return 1;
-}
-
 int x12_gpu_present_readback(int idx, uint8_t *out, uint32_t stride_bytes) {
     if (split) return 0; /* A single slot no longer spans the canvas. */
-    if (!ready || idx < 0 || idx > 1 || !pres[idx].bo || !canvas_w) {
+    if (!ready || idx < 0 || idx > 1 || !pres[idx].bo ||
+        !readback_layout_ok(out, stride_bytes)) {
         return 0;
     }
     p_glBindFramebuffer(GL_FRAMEBUFFER, copy_fbo);

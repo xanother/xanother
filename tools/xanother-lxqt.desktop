@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=X12 (LXQt, GPU)
+Comment=LXQt on X12 with GPU rendering and direct DRM/KMS output
+Comment[ru]=LXQt через X12 с рендерингом на GPU и выводом DRM/KMS
+Exec=/usr/local/libexec/xanother-x12/x12-session --gdm --desktop lxqt
+TryExec=/usr/local/libexec/xanother-x12/x12-session

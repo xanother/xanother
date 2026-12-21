@@ -23,6 +23,13 @@ struct x12_view {
     uint32_t w, h;
 };
 
+// Use identical rounded logical dimensions for placement, input and rendering.
+static inline uint32_t x12_logical_extent(uint32_t pixels, uint32_t scale) {
+    if (!scale) scale = 256;
+    uint64_t logical = ((uint64_t)pixels * 256u + scale / 2) / scale;
+    return logical > (1u << 24) ? (1u << 24) : (uint32_t)logical;
+}
+
 // role_kind values, 0 means the surface is never composited
 enum x12_role {
     ROLE_NONE = 0,
@@ -41,6 +48,8 @@ enum x12_role {
 #define X12_MAX_CBS 8
 
 // 'XR24' and 'AR24', drm fourcc for xrgb8888 and premultiplied argb8888
+// X12 private format PQ10, BT.2020 PQ in little-endian XR30 storage.
+#define X12_FORMAT_PQ10 0x30315150u
 #define X12_FORMAT_XRGB8888 0x34325258u
 #define X12_FORMAT_ARGB8888 0x34325241u
 
@@ -60,9 +69,6 @@ struct x12_pool_state {
     size_t size;
     // 1 = server side pixels fed by pool writes, freed with free()
     int net;
-    // backing file of a shm pool, kept open so a carve past the recorded
-    // size can re-stat and widen the mapping; -1 for net pools
-    int fd;
 };
 
 struct x12_buffer_state {
@@ -81,11 +87,6 @@ struct x12_retire {
     uint32_t buffer_id;  // 0 = the frame carried no buffer
     int gpu_read;        // fence is a server-generated completion fd
     int fence;           // sync_file fd, -1 = always ready
-    // first pass this fence failed to signal in, zero until stamped.
-    // a silent fence wedges every release credit behind it and the
-    // whole session stalls on its last frame, so the drain drops the
-    // guard past a grace window
-    int64_t fence_since_ns;
     uint32_t cbs[X12_MAX_CBS];
     uint8_t n_cbs;
     // presentation feedback: the token names this commit and shown_ns
@@ -125,12 +126,6 @@ struct x12_surface_state {
     uint32_t current_scale, current_transform, current_sync;
     int gpu_read; // after acquire, fence may guard an asynchronous GPU read
     int fence;  // guard of the current frame, -1 = none
-    // monotonic stamp of the first compositor pass this fence failed to
-    // signal in, zero while the fence has not been parked yet. a fence
-    // that stays silent past the grace window is a driver lie, the
-    // compositor drops it rather than freezing every repaint of the
-    // surface forever
-    int64_t fence_since_ns;
     uint32_t current_cbs[X12_MAX_CBS];
     uint8_t n_current_cbs;
     // the commit token and the moment this frame reached the screen,

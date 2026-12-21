@@ -11,6 +11,7 @@
 // so a client never touches raw opcodes
 
 typedef struct x12c x12c;
+#define X12C_MAX_PROXIES 256
 
 // a proxy is the client side mirror of one server object
 typedef struct {

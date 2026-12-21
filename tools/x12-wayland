@@ -1,0 +1,18 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+# Run a Wayland application inside a nested Weston X11 window.
+set -eu
+if [ "$#" -eq 0 ]; then
+    echo 'Usage: x12-wayland command [arguments...]' >&2
+    exit 2
+fi
+if [ -z "${DISPLAY:-}" ] || [ -z "${X12_BRIDGE_SOCKET:-}" ]; then
+    echo 'x12-wayland: start this command inside an X12 session' >&2
+    exit 1
+fi
+if ! command -v weston >/dev/null 2>&1; then
+    echo 'x12-wayland: install Weston first' >&2
+    exit 1
+fi
+exec weston --backend=x11 --renderer=pixman --no-config --idle-time=0 -- \
+    env GDK_BACKEND=wayland QT_QPA_PLATFORM=wayland XDG_SESSION_TYPE=wayland "$@"

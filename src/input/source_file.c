@@ -6,6 +6,7 @@
 
 #include <fcntl.h>
 #include <stdio.h>
+#include <sys/stat.h>
 #include <string.h>
 #include <unistd.h>
 
@@ -18,6 +19,7 @@
 // through loose globals
 struct file_src {
     int fd;
+    int regular;
     char path[256];
     // a read may split lines anywhere, the tail waits here for the rest
     char acc[4096];
@@ -32,11 +34,24 @@ int x12_input_file_open(const char *path) {
     if (strlen(path) >= sizeof file_src.path) {
         return -1;
     }
+    int fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+    struct stat st;
+    if (fd < 0) return -1;
+    if (fstat(fd, &st) != 0) {
+        close(fd);
+        return -1;
+    }
+    if (!S_ISREG(st.st_mode) && !S_ISFIFO(st.st_mode)) {
+        close(fd);
+        return -1;
+    }
+    if (file_src.fd >= 0) close(file_src.fd);
     strcpy(file_src.path, path);
-    file_src.fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+    file_src.fd = fd;
+    file_src.regular = S_ISREG(st.st_mode);
     file_src.acc_len = 0;
     file_src.dropping = 0;
-    return file_src.fd < 0 ? -1 : 0;
+    return 0;
 }
 
 int x12_input_file_fill(struct pollfd *pfds, int max) {
@@ -59,14 +74,20 @@ static void push_line(char *line) {
         e.x = a;
         e.y = b;
     } else if (sscanf(line, "button %d %15s", &a, w1) == 2) {
+        if (a < 1 || a > 3 || (strcmp(w1, "press") != 0 && strcmp(w1, "release") != 0))
+            return;
         e.kind = IN_BUTTON;
         e.code = (uint32_t)a;
         e.pressed = strcmp(w1, "press") == 0;
     } else if (sscanf(line, "key %d %15s", &a, w1) == 2) {
+        if (a < 0 || (strcmp(w1, "press") != 0 && strcmp(w1, "release") != 0))
+            return;
         e.kind = IN_KEY;
         e.code = (uint32_t)a;
         e.pressed = strcmp(w1, "press") == 0;
     } else if (sscanf(line, "axis %15s %d", w2, &a) == 2) {
+        if (strcmp(w2, "horizontal") != 0 && strcmp(w2, "vertical") != 0)
+            return;
         uint32_t axis = 0;
         const char *name = strcmp(w2, "horizontal") == 0
                                ? "horizontal-scroll"
@@ -92,13 +113,17 @@ static void push_line(char *line) {
 static void accept_bytes(const char *buf, size_t count) {
     for (size_t i=0; i<count; i++) {
         if (buf[i]=='\n') {
-            file_src.acc[file_src.acc_len]=0;
-            if (!file_src.dropping && file_src.acc_len && file_src.acc[0]!='#')
-                push_line(file_src.acc);
+            if (file_src.acc_len >= sizeof file_src.acc) {
+                fprintf(stderr,"x12-server: invalid input line length, dropping\n");
+            } else {
+                file_src.acc[file_src.acc_len]=0;
+                if (!file_src.dropping && file_src.acc_len && file_src.acc[0]!='#')
+                    push_line(file_src.acc);
+            }
             file_src.acc_len=0;
             file_src.dropping=0;
         } else if (!file_src.dropping) {
-            if (!buf[i] || file_src.acc_len == sizeof file_src.acc-1) {
+            if (!buf[i] || file_src.acc_len >= sizeof file_src.acc-1) {
                 fprintf(stderr,"x12-server: invalid or oversized input line, dropping\n");
                 file_src.dropping=1;
                 file_src.acc_len=0;
@@ -111,7 +136,8 @@ void x12_input_file_pump(const struct pollfd *pfds, int count) {
     for (int i=0; i<count; i++) {
         if (pfds[i].fd!=file_src.fd || !(pfds[i].revents & (POLLIN|POLLHUP))) continue;
         char buf[4096];
-        // Bound time per turn even if the writer never stops.
+        // Bound this source to 64 KiB per turn so a busy writer cannot
+        // starve other clients; remaining bytes are picked up next turn.
         for (int batch=0; batch<16; batch++) {
             ssize_t n=read(file_src.fd,buf,sizeof buf);
             if (n>0) {
@@ -119,8 +145,14 @@ void x12_input_file_pump(const struct pollfd *pfds, int count) {
                 continue;
             }
             if (!n) {
+                // A finite input script runs once. Only a FIFO reopens for another writer.
+                if (file_src.regular && file_src.acc_len && !file_src.dropping) {
+                    file_src.acc[file_src.acc_len] = 0;
+                    if (file_src.acc[0] != '#') push_line(file_src.acc);
+                }
                 close(file_src.fd);
-                file_src.fd=open(file_src.path,O_RDONLY|O_NONBLOCK|O_CLOEXEC);
+                file_src.fd = file_src.regular ? -1 :
+                    open(file_src.path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
                 file_src.acc_len=0;
                 file_src.dropping=0;
             }

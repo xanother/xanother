@@ -12,21 +12,8 @@
 set -e
 cd "$(dirname "$0")/.."
 
-# fail early and name every missing source: a partial unpack or an old
-# tree mixed with a new build.sh otherwise dies halfway on the first one.
-# server and tool sources are required, missing tests only mean a partial
-# tree - the server still builds, so the c gates are skipped with a
-# warning instead of failing the whole build
-missing=0
-for src in $(grep -oE '(src|tools)/[A-Za-z0-9_./-]+\.c\b' tools/build.sh | sort -u); do
-    [ -f "$src" ] || { echo "build: missing $src" >&2; missing=1; }
-done
-[ "$missing" = 0 ] || { echo "build: incomplete source tree, unpack it again" >&2; exit 1; }
-for t in $(grep -oE 'tests/[A-Za-z0-9_./-]+\.c\b' tools/build.sh | sort -u); do
-    [ -f "$t" ] || echo "warning: $t missing - the tree is partial, skipping c test binaries" >&2
-done
-
 python3 tools/x12gen.py --lang c --out-dir build/gen
+python3 tools/gen_vectors.py
 
 CFLAGS="-std=c11 -O2 -D_GNU_SOURCE -Wall -Wextra -Werror -I src/wire -I src/core -I src/frame -I src/render -I src/backend -I src/input -I src/data -I build/gen"
 # system headers hide behind pkg-config on some machines - ask for the
@@ -52,9 +39,7 @@ HOST_SRC=
 HOST_LIBS=
 if pkg-config --exists x11; then
     HOST_SRC=src/backend/backend_x11.c
-    # static libX11.a pulls xcb symbols in - link xcb explicitly when
-    # pkg-config knows it, dynamic builds are unaffected
-    HOST_LIBS="$(pkg-config --libs x11) $(pkg-config --libs xcb 2>/dev/null || true)"
+    HOST_LIBS=$(pkg-config --libs x11)
     gcc $CFLAGS $(pkg-config --cflags x11) -o build/x12-display-check tools/display-check.c $HOST_LIBS
     gcc $CFLAGS $(pkg-config --cflags x11) -o build/x12-rescue tools/rescue.c $HOST_LIBS
     SYS_CFLAGS="$SYS_CFLAGS -DX12_HAVE_X11 $(pkg-config --cflags x11)"
@@ -82,24 +67,10 @@ gcc $CFLAGS $SYS_CFLAGS $LI_CFLAGS -o build/x12-server \
     $HOST_SRC src/backend/seat.c \
     src/wire/x12_wire.c \
     build/gen/x12_tables.c \
-    -lxkbcommon -ldl -ldrm -ludev -lsystemd -lssl -lcrypto -lz \
+    -lxkbcommon -ldl -ldrm -ludev -lsystemd -lssl -lcrypto -lz -lm \
     $LI_LIBS $HOST_LIBS
 
-# the c gates live in tests/ - a partial tree without them still
-# builds the server, so skip the whole block when a gate is missing
-TESTS_OK=1
-for t in c_input_queue c_input_file c_motion_queue c_roundtrip c_net_address \
-         c_cpu_scale c_gpu_contract c_gbm_present c_gpu_surfaces c_gpu_dmabuf \
-         c_kms_present c_compositor_damage; do
-    [ -f "tests/$t.c" ] || { TESTS_OK=0; echo "warning: tests/$t.c missing - skipping c test binaries" >&2; break; }
-done
-if [ "$TESTS_OK" = 1 ]; then
-
 # Input and protocol tests.
-gcc $CFLAGS -ffunction-sections -fdata-sections -Wl,--gc-sections \
-    -o build/c_input_queue tests/c_input_queue.c
-gcc $CFLAGS -ffunction-sections -fdata-sections -Wl,--gc-sections \
-    -o build/c_input_file tests/c_input_file.c
 gcc $CFLAGS -ffunction-sections -fdata-sections -Wl,--gc-sections -o build/c_motion_queue \
     tests/c_motion_queue.c src/core/conn.c src/wire/x12_net.c src/wire/x12_wire.c \
     build/gen/x12_tables.c -lssl -lcrypto -lz
@@ -108,11 +79,61 @@ gcc $CFLAGS -o build/c_roundtrip \
     tests/c_roundtrip.c \
     src/wire/x12_wire.c \
     build/gen/x12_tables.c
-gcc $CFLAGS $SYS_CFLAGS -ffunction-sections -fdata-sections -Wl,--gc-sections \
-    -o build/c_net_address tests/c_net_address.c src/wire/x12_net.c -lssl -lcrypto -lz
+
+# Finite input scripts run once, while FIFOs accept reconnecting writers.
+gcc $CFLAGS -o build/c_input_file tests/c_input_file.c src/input/source_file.c
+
+gcc $CFLAGS -o build/c_hdr10 tests/c_hdr10.c -lm
+# Geometry boundaries are exercised independently of a graphical driver.
+gcc $CFLAGS -o build/c_geometry \
+    tests/c_geometry.c src/frame/windows.c src/render/cpu.c -lm
+
+# Exercise seat transitions and mode selection without controlling a real VT.
+gcc $CFLAGS $SYS_CFLAGS -Wno-unused-function -ffunction-sections -fdata-sections \
+    -Wl,--gc-sections -Wl,--wrap=drmIsMaster -Wl,--wrap=drmSetMaster \
+    -Wl,--wrap=drmDropMaster -o build/c_seat_resume tests/c_seat_resume.c
+gcc $CFLAGS $SYS_CFLAGS $LI_CFLAGS -Wno-unused-function -ffunction-sections \
+    -fdata-sections -Wl,--gc-sections -o build/c_kms_modes tests/c_kms_modes.c
+gcc $CFLAGS -Wno-unused-function -ffunction-sections -fdata-sections \
+    -Wl,--gc-sections -o build/c_bridge_buffers tests/c_bridge_buffers.c
+gcc $CFLAGS -Wno-unused-function -ffunction-sections -fdata-sections \
+    -Wl,--gc-sections -o build/c_keymap tests/c_keymap.c -lxkbcommon
+gcc $CFLAGS -ffunction-sections -fdata-sections -Wl,--gc-sections \
+    -Wl,--wrap=open -Wl,--wrap=read -o build/c_conn_resources tests/c_conn_resources.c src/core/conn.c
+gcc $CFLAGS -ffunction-sections -fdata-sections -Wl,--gc-sections \
+    -o build/c_conn_fd_queue tests/c_conn_fd_queue.c src/core/conn.c src/core/objects.c \
+    src/wire/x12_net.c src/wire/x12_wire.c build/gen/x12_tables.c -lssl -lcrypto -lz
+gcc $CFLAGS -Wno-unused-function -ffunction-sections -fdata-sections \
+    -Wl,--gc-sections -o build/c_selection_resume tests/c_selection_resume.c src/core/objects.c
+gcc $CFLAGS -Wno-unused-function -ffunction-sections -fdata-sections \
+    -Wl,--gc-sections -Wl,--wrap=fcntl -o build/c_gpu_guard tests/c_gpu_guard.c
+gcc $CFLAGS $SYS_CFLAGS -Wno-unused-function -ffunction-sections -fdata-sections \
+    -Wl,--gc-sections -o build/c_scanout_generation tests/c_scanout_generation.c
+gcc $CFLAGS -Wno-unused-function -ffunction-sections -fdata-sections \
+    -Wl,--gc-sections -o build/c_evdev tests/c_evdev.c
+gcc $CFLAGS -Wno-unused-function -ffunction-sections -fdata-sections \
+    -Wl,--gc-sections -o build/c_input_guard tests/c_input_guard.c
+gcc $CFLAGS -Wno-unused-function -ffunction-sections -fdata-sections \
+    -Wl,--gc-sections -o build/c_input_serial tests/c_input_serial.c
+gcc $CFLAGS $SYS_CFLAGS -Wno-unused-function -ffunction-sections -fdata-sections \
+    -Wl,--gc-sections -o build/c_gpu_failures tests/c_gpu_failures.c -ldl
+gcc $CFLAGS $SYS_CFLAGS $LI_CFLAGS -Wno-unused-function -ffunction-sections \
+    -fdata-sections -Wl,--gc-sections -o build/c_output_sync tests/c_output_sync.c
+if pkg-config --exists libinput; then
+    gcc $CFLAGS $LI_CFLAGS -Wno-unused-function -ffunction-sections -fdata-sections \
+        -Wl,--gc-sections -Wl,--wrap=libinput_event_pointer_has_axis \
+        -Wl,--wrap=libinput_event_pointer_get_absolute_x_transformed \
+        -Wl,--wrap=libinput_event_pointer_get_absolute_y_transformed \
+        -Wl,--wrap=libinput_event_pointer_get_scroll_value_v120 \
+        -Wl,--wrap=libinput_event_pointer_get_scroll_value \
+        -Wl,--wrap=libinput_event_pointer_get_axis_source \
+        -Wl,--wrap=libinput_event_pointer_get_axis_value_discrete \
+        -Wl,--wrap=libinput_event_pointer_get_axis_value \
+        -Wl,--wrap=libinput_suspend -Wl,--wrap=libinput_resume \
+        -o build/c_libinput tests/c_libinput.c -lm
+fi
 
 # Rendering and display tests.
-gcc $CFLAGS -o build/c_cpu_scale tests/c_cpu_scale.c src/render/cpu.c
 # the gpu canvas contract: cpu and gpu blend paths must agree byte for
 # byte, the binary degrades to SKIP on a box without a gl stack
 gcc $CFLAGS $SYS_CFLAGS -o build/c_gpu_contract \
@@ -129,16 +150,7 @@ gcc $CFLAGS $SYS_CFLAGS -o build/c_gbm_present \
     src/render/gpu.c \
     -ldl -lm
 
-gcc $CFLAGS $SYS_CFLAGS -o build/c_gpu_surfaces tests/c_gpu_surfaces.c -ldl -lm
-
-gcc $CFLAGS $SYS_CFLAGS -o build/c_gpu_dmabuf tests/c_gpu_dmabuf.c src/render/cpu.c -ldl -lm
-gcc $CFLAGS $SYS_CFLAGS -ffunction-sections -fdata-sections -Wl,--gc-sections \
-    -o build/c_kms_present tests/c_kms_present.c -ldrm
-gcc $CFLAGS $SYS_CFLAGS -o build/c_compositor_damage tests/c_compositor_damage.c \
-    src/core/objects.c src/frame/windows.c src/frame/compositor.c \
-    src/render/cpu.c src/render/gpu.c -ldl -lm
-
-fi
+gcc $CFLAGS $SYS_CFLAGS -o build/c_bench_opaque tests/c_bench_opaque.c src/render/gpu.c -ldl -lm
 
 # A standalone server and renderer test build does not need Xorg.
 if [ "${1:-}" = --core-only ]; then

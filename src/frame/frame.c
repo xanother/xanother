@@ -5,7 +5,6 @@
 
 #include <poll.h>
 #include <errno.h>
-#include <stdio.h>
 #include <unistd.h>
 
 #include "output.h"
@@ -107,7 +106,6 @@ static int retire_current(struct x12_conn *c, struct x12_surface_state *s) {
     e->gpu_read = s->gpu_read;
     s->gpu_read = 0;
     e->fence = s->fence;
-    e->fence_since_ns = 0;
     s->fence = -1;
     e->n_cbs = s->n_current_cbs;
     for (uint8_t i = 0; i < s->n_current_cbs; i++) {
@@ -168,14 +166,7 @@ int x12_frame_commit(struct x12_conn *c, uint32_t surface_id,
         // nothing ever sat in the slot, the surface never had pixels
         s->has_current = 0;
     }
-    if (s->fence >= 0 && s->fence != s->pending_fence) {
-        // the previous guard dies with the frame it guarded, its grace
-        // stamp must not leak into the next fence
-        close(s->fence);
-        s->fence = -1;
-    }
     s->fence = s->pending_fence;
-    s->fence_since_ns = 0;
     s->pending_fence = -1;
     for (uint8_t i = 0; i < s->n_pending_cbs; i++) {
         s->current_cbs[i] = s->pending_cbs[i];
@@ -220,10 +211,10 @@ static void retire_free_cbs(struct x12_conn *c, struct x12_retire *e,
         }
     }
 }
-static void emit_copy_present(uint64_t token, uint64_t ns, uint32_t outs) {
+static void emit_copy_present(struct x12_conn *c, uint64_t token, uint64_t ns, uint32_t outs) {
     for (int out = 0; out < X12_OUTPUT_SLOTS; out++) {
         if (outs & (1u << out)) {
-            x12_output_present(out, token, X12_OUTPUT_PRESENT_KIND_COPY, ns);
+            x12_output_present(c, out, token, X12_OUTPUT_PRESENT_KIND_COPY, ns);
         }
     }
 }
@@ -231,26 +222,8 @@ void x12_frame_drain(struct x12_conn *c, struct x12_surface_state *s) {
     while (s->n_retire > 0) {
         struct x12_retire *e = &s->retire[0];
         if (!fence_ready(e->fence)) {
-            // a fence the kernel never signals wedges every release
-            // credit behind it: the clients stall, the compositor keeps
-            // painting a canvas nobody frees and the screen freezes on
-            // its last frame. past the grace window the guard drops,
-            // one possibly torn frame beats a dead session
-            int64_t now = (int64_t)x12_now_ns();
-            if (!e->fence_since_ns) {
-                e->fence_since_ns = now;
-                return;
-            }
-            if (now - e->fence_since_ns < 8000000000ll) {
-                return;
-            }
-            static int warned;
-            if (!warned) {
-                fprintf(stderr, "x12-server: retire fence never signaled, release queue resumed\n");
-                warned = 1;
-            }
-            close(e->fence);
-            e->fence = -1;
+            // the front frame owns the order, later credits wait behind it
+            return;
         }
         // a stolen frame keeps its buffer hostage until the scanout
         // session sees the replacing flip, everything else credits now
@@ -261,7 +234,7 @@ void x12_frame_drain(struct x12_conn *c, struct x12_surface_state *s) {
         // the outputs hear about every frame that reached their screen,
         // the token names its commit and the time is the scanout moment
         if (e->shown) {
-            emit_copy_present(e->token, e->shown_ns, e->shown_outs);
+            emit_copy_present(c, e->token, e->shown_ns, e->shown_outs);
         }
         if (e->fence >= 0) {
             close(e->fence);
@@ -316,7 +289,7 @@ void x12_frame_presented(struct x12_conn *c, uint32_t surface_id, uint64_t ns,
     if (synchronous) {
         // Repainting the same commit can expose it on new outputs.
         // Send one event per output while keeping buffer ownership intact.
-        emit_copy_present(s->token, ns, outs & ~s->shown_outs);
+        emit_copy_present(c, s->token, ns, outs & ~s->shown_outs);
     } else {
         s->shown = 1;
         s->shown_ns = ns;
@@ -356,10 +329,12 @@ void x12_frame_drop_buffer(struct x12_conn *c, struct x12_surface_state *s,
     if (s->pending.object == buffer_id) {
         s->pending.object = 0;
         s->pending.pixels = 0;
+        s->pending.dmabuf_fd = -1;
     }
     if (s->current.object == buffer_id) {
         s->current.object = 0;
         s->current.pixels = 0;
+        s->current.dmabuf_fd = -1;
         s->has_current = 0;
     }
 }

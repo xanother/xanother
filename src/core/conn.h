@@ -15,10 +15,17 @@
 // object table. the struct carries every limit the connection can hit
 struct x12_conn {
     int fd;
+    uint64_t incarnation;
     // tls connection object on tls transports, NULL otherwise
     void *tls;
     // 1 on tcp and tls: no scm rights exists there, fd passing refuses
     int net;
+    // network clients authenticate in hello against X12_AUTH_TOKEN;
+    // unix transports are authenticated by the peer uid check instead
+    int authed;
+    // peer identity for resume binding: the ip literal on network
+    // transports, "unix:<uid>" on unix sockets, empty when unknown
+    char peer[64];
     // envelope staging for the network transports, allocated on first
     // use. bytes arrive framed as [hdr][raw_len][data] and peel into in
     uint8_t *netbuf;
@@ -26,6 +33,7 @@ struct x12_conn {
     uint8_t in[X12_IO_BUF];
     size_t in_len;
     uint8_t out[X12_IO_BUF];
+    uint8_t frame_scratch[X12_IO_BUF];
     size_t out_len;
     size_t motion_tail;
     uint32_t motion_object, motion_surface;
@@ -37,6 +45,7 @@ struct x12_conn {
     // handlers take the descriptor out of the list when they consume it
     uint64_t out_fds_sent;
     uint32_t caps;
+    unsigned bad_opcodes;
     uint32_t serial;
     // seat objects this client bound, 0 means no device. one pointer
     // and one keyboard per client, a second get refuses loudly
@@ -64,6 +73,9 @@ struct x12_conn {
     int parked;
     uint64_t resume_token;
     uint64_t park_deadline;
+    int tls_handshaking;
+    short tls_wait_events;
+    uint64_t tls_deadline;
     struct x12_objects objects;
 };
 

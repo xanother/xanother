@@ -15,9 +15,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/time.h>
 #include <sys/un.h>
-#include <time.h>
 #include <unistd.h>
 
 #include <openssl/err.h>
@@ -219,11 +219,16 @@ x12_net_listen(const struct x12_net_addr *a, void **tls_ctx_out)
         addr.sun_family = AF_UNIX;
         snprintf(addr.sun_path, sizeof addr.sun_path, "%.*s",
                  (int)sizeof addr.sun_path - 1, a->path);
-        // the socket file stays behind otherwise and the next listen
-        // fails on the stale one
-        unlink(a->path);
-        if (bind(s, (struct sockaddr *)&addr, sizeof addr) != 0 ||
-            listen(s, 8) != 0) {
+        // Never unlink an existing path: it may be a regular file or a
+        // socket owned by a running server. bind reports EADDRINUSE.
+        // owner-only from the first instant: a permissive umask would
+        // leave a window where any local user can connect, the peer
+        // uid check at accept is the second lock, this is the first
+        mode_t saved_umask = umask(0077);
+        int bound = bind(s, (struct sockaddr *)&addr, sizeof addr) == 0 &&
+                    chmod(a->path, 0600) == 0 && listen(s, 8) == 0;
+        umask(saved_umask);
+        if (!bound) {
             perror("x12-net: unix bind");
             close(s);
             return -1;
@@ -235,6 +240,10 @@ x12_net_listen(const struct x12_net_addr *a, void **tls_ctx_out)
     if (s < 0) {
         perror("x12-net: tcp bind");
         return -1;
+    }
+    const char *insecure = getenv("X12_TLS_INSECURE");
+    if (a->kind == X12_NET_TLS && insecure && *insecure && strcmp(insecure, "0") != 0) {
+        fprintf(stderr, "x12-net: warning: TLS certificate verification disabled by X12_TLS_INSECURE\n");
     }
     if (a->kind == X12_NET_TLS) {
         SSL_CTX *ctx = tls_server_ctx();
@@ -265,49 +274,21 @@ x12_net_accept(void *tls_ctx, const struct x12_net_addr *a, int fd,
         return -1;
     }
     SSL_set_fd(ssl, fd);
-    // the handshake gets one absolute deadline: a client that drips a
-    // byte per poll beat must not hold the slot forever, progress does
-    // not buy extra time and the failure names itself
     x12_net_set_nonblock(fd);
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    uint64_t deadline = (uint64_t)ts.tv_sec * 1000ull +
-                        (uint64_t)ts.tv_nsec / 1000000ull +
-                        X12_HANDSHAKE_TIMEOUT_MS;
-    int ok = 0;
-    for (;;) {
-        int rc = SSL_accept(ssl);
-        if (rc == 1) {
-            ok = 1;
-            break;
-        }
-        int err = SSL_get_error(ssl, rc);
-        if (err != SSL_ERROR_WANT_READ && err != SSL_ERROR_WANT_WRITE) {
-            break;
-        }
-        clock_gettime(CLOCK_MONOTONIC, &ts);
-        uint64_t now = (uint64_t)ts.tv_sec * 1000ull +
-                       (uint64_t)ts.tv_nsec / 1000000ull;
-        if (now >= deadline) {
-            tls_log("tls accept handshake timed out");
-            break;
-        }
-        struct pollfd pfd;
-        pfd.fd = fd;
-        pfd.events = err == SSL_ERROR_WANT_READ ? POLLIN : POLLOUT;
-        pfd.revents = 0;
-        int left = deadline - now > 1000 ? 1000 : (int)(deadline - now);
-        if (poll(&pfd, 1, left) <= 0) {
-            continue;
-        }
-    }
-    if (!ok) {
-        tls_log("tls accept handshake failed");
-        SSL_free(ssl);
-        return -1;
-    }
     *tls_out = ssl;
     return 0;
+}
+
+int x12_net_handshake(void *tls, short *events) {
+    int rc = SSL_accept((SSL *)tls);
+    if (rc == 1) return 1;
+    int err = SSL_get_error((SSL *)tls, rc);
+    if (err == SSL_ERROR_WANT_READ || err == SSL_ERROR_WANT_WRITE) {
+        *events = err == SSL_ERROR_WANT_READ ? POLLIN : POLLOUT;
+        return 0;
+    }
+    tls_log("tls accept handshake failed");
+    return -1;
 }
 
 int

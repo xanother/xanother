@@ -21,8 +21,13 @@ int x12_dispatch(struct x12_conn *c, const uint8_t *frame, size_t len) {
     const x12_msg_desc *msg = x12_msg_find(o->iface, X12_REQUEST, opcode);
     if (!msg) {
         x12_conn_error(c, X12_ERROR_CODE_BAD_VALUE, object);
+        if (++c->bad_opcodes >= X12_MAX_BAD_OPCODES) {
+            x12_conn_kill(c, "too many unknown opcodes");
+            return -1;
+        }
         return 0;
     }
+    c->bad_opcodes = 0;
     x12_arg args[X12_MAX_ARGS];
     uint32_t obj_id = 0;
     uint64_t ts = 0;

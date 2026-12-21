@@ -17,6 +17,7 @@
 // what a claim or a clear did to the slot, the caller decides the events
 struct x12_selection_change {
     struct x12_conn *prev_owner;
+    uint64_t prev_incarnation;
     uint32_t prev_source;
     int changed;
 };
@@ -32,6 +33,8 @@ void x12_selection_clear(int primary, struct x12_selection_change *out);
 void x12_selection_owner(int primary, struct x12_conn **owner,
                          uint32_t *source_id);
 uint32_t x12_selection_generation(int primary);
+// Reconcile offers and generations lost while the session was parked.
+void x12_selection_resync(struct x12_conn *c);
 
 // the full change reaction: cancelled for a replaced owner, finished for
 // every offer pinned to the old generation, the new generation to every

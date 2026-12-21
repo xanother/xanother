@@ -155,31 +155,20 @@ def login_state():
     return dict(line.split("=", 1) for line in result.stdout.splitlines() if "=" in line)
 
 
-# PAM services of the display managers that can start a wayland-sessions
-# entry. "<name>-autologin" and "gdm-password" match by their prefix.
-LOGIN_SERVICES = ("gdm", "sddm", "plasmalogin", "lightdm", "greetd", "ly")
-
-
-def login_service(name):
-    if name.endswith("-greeter"):
-        return False
-    return any(name == s or name.startswith(s + "-") for s in LOGIN_SERVICES)
-
-
 def await_login(log):
     deadline = time.monotonic() + 12
     while True:
         state = login_state()
-        if (not login_service(state.get("Service", "")) or
+        if (not state.get("Service", "").startswith("gdm-") or
                 state.get("Class") not in ("user", "user-early") or
                 state.get("Remote") != "no" or state.get("Seat") != "seat0" or
                 state.get("Type") == "x11"):
-            raise RuntimeError(f"Expected local display manager login on seat0, got {state}")
+            raise RuntimeError(f"Expected local GDM user login on seat0, got {state}")
         if state.get("Active") == "yes" and int(state.get("VTNr") or 0) > 0:
-            print("DM login:", state, file=log, flush=True)
+            print("GDM login:", state, file=log, flush=True)
             return
         if time.monotonic() >= deadline:
-            raise RuntimeError(f"Login VT not active: {state}")
+            raise RuntimeError(f"GDM VT not active: {state}")
         time.sleep(.2)
 
 
@@ -275,8 +264,28 @@ def start_kms(opts, log, managed, compat=False, readback=False, balanced=False, 
     if not (0 < w <= 8192 and 0 < h <= 8192):
         raise RuntimeError(f"Unusable KMS canvas {w}x{h}")
     if managed and not compat and gpu != 1:
-        raise RuntimeError("GPU canvas unavailable. Returning to the login screen.")
+        raise RuntimeError("GPU canvas unavailable. Returning to GDM.")
     return host, w, h
+
+
+# --desktop key -> (session command, XDG_CURRENT_DESKTOP). the first
+# two entries predate the table; every entry is a desktop the session
+# installer can offer when its session binary is present. bare window
+# managers (bspwm, openbox, i3) are their own session command
+DESKTOPS = {
+    "xfce": (["xfce4-session"], "XFCE"),
+    "bspwm": (["bspwm"], "bspwm"),
+    "plasma": (["startplasma-x11"], "KDE"),
+    "gnome": (["gnome-session"], "GNOME"),
+    "mate": (["mate-session"], "MATE"),
+    "lxqt": (["lxqt-session"], "LXQt"),
+    "lxde": (["lxsession"], "LXDE"),
+    "cinnamon": (["cinnamon-session"], "X-Cinnamon"),
+    "budgie": (["budgie-desktop"], "Budgie"),
+    "enlightenment": (["enlightenment_start"], "Enlightenment"),
+    "openbox": (["openbox"], "OPENBOX"),
+    "i3": (["i3"], "i3"),
+}
 
 
 def run(args, tmp, log=None):
@@ -298,7 +307,7 @@ def run_session(args, tmp, log, server_control=None, bridge_control=None):
             raise RuntimeError("Install libinput development files and rebuild for KMS")
         if args.gdm:
             if os.getuid() == 0:
-                raise RuntimeError("Display manager login must run as the desktop user, not root")
+                raise RuntimeError("GDM login must run as the desktop user")
             await_login(log)
             rows = list(cards())
             print("DRM inventory:", rows, file=log, flush=True)
@@ -317,7 +326,7 @@ def run_session(args, tmp, log, server_control=None, bridge_control=None):
                                "For a window omit --kms.")
     elif not os.getenv("DISPLAY") or "x11-window" not in features:
         raise RuntimeError("Window mode needs DISPLAY and a build with libX11 development files")
-    command = args.command or ["xfce4-session"]
+    command = args.command or DESKTOPS[args.desktop][0]
     for tool in ["xdpyinfo", "xauth", "xkbcomp", "dbus-run-session", command[0]]:
         if not shutil.which(tool):
             raise RuntimeError(f"Missing program: {tool}")
@@ -385,10 +394,19 @@ def run_session(args, tmp, log, server_control=None, bridge_control=None):
         env["X12_PROFILE"] = args.profile
         print(f"X12 requested glamor={accel} dri3={accel}", file=log, flush=True)
     auth = tmp / "Xauthority"
+    # grants name executables by absolute path: the bridge matches
+    # /proc/<pid>/exe and never trusts a claimed process name, so
+    # resolve the desktop shell names through PATH here and drop
+    # whatever is not installed
+    grant_names = ("xfwm4,xfce4-session,xfce4-panel,xfdesktop,xfsettingsd,"
+                   "xfce4-display-s,wrapper-1.0,wrapper-2.0,xrandr,bspwm,sxhkd,polybar,rofi,"
+                   "plasmashell,kwin_x11,gnome-shell,mate-panel,lxqt-panel,cinnamon,"
+                   "nemo-desktop,budgie-panel,budgie-desktop,enlightenment,openbox,i3").split(",")
+    grants = ",".join(p for n in grant_names if (p := shutil.which(n)))
     env.update(X12_DESKTOP_COORDS="1", XAUTHORITY=str(auth), X12_BRIDGE_SOCKET=sock, X12_BRIDGE_CURSOR="1",
                X12_BRIDGE_FULLSCREEN="1", XDG_SESSION_TYPE="x11", GDK_BACKEND="x11",
-               QT_QPA_PLATFORM="xcb", XDG_CURRENT_DESKTOP="XFCE",
-               X12_BRIDGE_GRANTS="xfwm4,xfce4-session,xfce4-panel,xfdesktop,xfsettingsd,xfce4-display-s,wrapper-1.0,wrapper-2.0,xrandr")
+               QT_QPA_PLATFORM="xcb", XDG_CURRENT_DESKTOP=DESKTOPS[args.desktop][1],
+               X12_BRIDGE_GRANTS=grants)
     if args.kms:
         env["X12_KMS_LAYOUT"] = "1"
     for key, value in FIREFOX_X11.items():
@@ -404,31 +422,16 @@ def run_session(args, tmp, log, server_control=None, bridge_control=None):
     capture = tmp / "capture.auth"
     capture_cookie = secrets.token_hex(16)
     server_auth = tmp / "server.auth"
-    menu_groups = []
-    # Session-local entries only. Never change host Flatpak overrides.
-    if (root / "x12-app").is_file():
-        menus = tmp / "share" / "applications"
-        menus.mkdir(parents=True)
-        data_home = Path(env.get("XDG_DATA_HOME") or Path.home() / ".local/share")
-        data_dirs = env.get("XDG_DATA_DIRS") or "/usr/local/share:/usr/share"
-        menu_groups = install_app_desktops(menus, data_home, data_dirs, tmp)
-        env["XDG_DATA_DIRS"] = f"{menus.parent}:{data_dirs}"
-    group_auth = {tmp / f"{app}.auth": secrets.token_hex(16) for app in (*APP_GROUPS, *menu_groups)}
+    group_auth = {tmp / f"{app}.auth": secrets.token_hex(16) for app in APP_GROUPS}
     share_auth = {tmp / f"{app}-share.auth": secrets.token_hex(16) for app in ELECTRON}
     credentials = {auth: cookie, capture: capture_cookie, **group_auth, **share_auth}
+    for path in credentials:
+        path.touch(mode=0o600)
+
     def authorize(display):
-        # All entries share the local address, protocol and display number.
-        # Reuse one xauth record instead of spawning two processes per app.
-        auth.touch(mode=0o600)
-        auth.write_bytes(b"")
-        sp.run(["xauth", "-q", "-f", auth], input=f"add {display} . {cookie}\n",
-               text=True, check=True, timeout=3)
-        record = auth.read_bytes()
-        if not record.endswith(bytes.fromhex(cookie)):
-            raise RuntimeError("Unexpected Xauthority record")
         for path, key in credentials.items():
-            path.touch(mode=0o600)
-            path.write_bytes(record[:-16] + bytes.fromhex(key))
+            sp.run(["xauth", "-q", "-f", path], input=f"add {display} . {key}\n",
+                   text=True, check=True, timeout=3)
 
     # Xserver reads the cookies before returning its allocated display number.
     authorize(":0")
@@ -462,32 +465,49 @@ def run_session(args, tmp, log, server_control=None, bridge_control=None):
     env["DISPLAY"] = display
     sp.run(["xdpyinfo"], env=env, stdout=sp.DEVNULL, stderr=log, check=True, timeout=6)
     check()
-    if not args.kms or args.trial or args.compat or args.readback or (args.gdm and nvidia_bridge):
+    if args.desktop == "xfce" and (not args.kms or args.trial or args.compat or args.readback or (args.gdm and nvidia_bridge)):
         # Keep the second XFCE session's settings and session restore files separate.
         for key in ("XDG_CONFIG_HOME", "XDG_CACHE_HOME"):
             folder = tmp / key
             folder.mkdir()
             env[key] = str(folder)
     print(f"X12 ready on {display}", flush=True)
+    # XFCE shortcuts and menu entries both resolve the screenshot tool through
+    # PATH. Give only that process the capture cookie, not the whole desktop.
+    screenshooter = shutil.which("xfce4-screenshooter")
+    if screenshooter:
+        import shlex
+        bindir = tmp / "screenshot-bin"
+        bindir.mkdir()
+        wrapper = bindir / "xfce4-screenshooter"
+        wrapper.write_text("#!/bin/sh\nexport XAUTHORITY=" + shlex.quote(str(capture)) +
+                           "\nexec " + shlex.quote(screenshooter) + ' "$@"\n')
+        wrapper.chmod(0o700)
+        env["PATH"] = str(bindir) + os.pathsep + env["PATH"]
     if log:
         print(f"Xx12 ready on {display}, starting {command[0]}", file=log, flush=True)
     if args.gdm and not (args.balanced or args.compat or args.readback):
-        # Xfwm only. Leave GLX and the DRI3 path available to applications.
+        # Keep the user's xfwm compositing setting so application windows can
+        # use transparency and shaped corners. Limit the workaround to xfwm;
+        # applications retain their normal GLX and DRI3 environment.
         wm = shutil.which("xfwm4")
         if wm:
             import shlex
             bindir = tmp / "wm-bin"
             bindir.mkdir()
             wrapper = bindir / "xfwm4"
-            # X12 owns the final GPU/KMS composition, but xfwm must still
-            # composite ARGB decorations and client-side popup shadows.
-            # Disabling it turns rounded borders and translucent menus into
-            # opaque rectangles.  Keep DRI3 disabled only for xfwm itself;
-            # desktop applications retain their normal rendering path.
             wrapper.write_text("#!/bin/sh\nexport LIBGL_DRI3_DISABLE=1\nexec " + shlex.quote(wm) +
-                               ' "$@" --compositor=on --vblank=xpresent\n')
+                               ' "$@" --vblank=off\n')
             wrapper.chmod(0o700)
             env["PATH"] = str(bindir) + os.pathsep + env["PATH"]
+    # Session-local entries only. Never change host Flatpak overrides.
+    if (root / "x12-app").is_file():
+        menus = tmp / "share" / "applications"
+        menus.mkdir(parents=True)
+        data_home = Path(env.get("XDG_DATA_HOME") or Path.home() / ".local/share")
+        data_dirs = env.get("XDG_DATA_DIRS") or "/usr/local/share:/usr/share"
+        install_app_desktops(menus, data_home, data_dirs, tmp)
+        env["XDG_DATA_DIRS"] = f"{menus.parent}:{data_dirs}"
     desktop = spawn(["dbus-run-session", "--", *command], env=env,
                     stderr=log if args.gdm else None)
     if args.gdm:
@@ -601,8 +621,8 @@ def main():
     parser.add_argument("--doctor", action="store_true", help="inspect build and DRM without taking the display")
     parser.add_argument("--trial", type=int, metavar="SECONDS",
                         help="end this test session automatically (10 to 300 seconds)")
-    parser.add_argument("--gdm", "--dm", dest="gdm", action="store_true",
-                        help="local display manager login with KMS and GPU")
+    parser.add_argument("--gdm", action="store_true", help="local GDM login with KMS and GPU")
+    parser.add_argument("--desktop", choices=tuple(DESKTOPS), default="xfce", help="desktop session to launch")
     parser.add_argument("--kms", action="store_true", help="direct DRM session on a free seat")
     parser.add_argument("--size", default="1280x720", help="window mode WxH")
     mode = parser.add_mutually_exclusive_group()
@@ -621,7 +641,7 @@ def main():
         return doctor()
     if args.gdm:
         if args.cpu or args.trial or args.command:
-            parser.error("--gdm requires the GPU Xfce session")
+            parser.error("--gdm does not accept a custom command, --cpu or --trial")
         args.kms = True
         if args.compat and args.gpu:
             parser.error("--compat conflicts with --gpu")

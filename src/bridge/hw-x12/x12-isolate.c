@@ -10,7 +10,9 @@
 // the grants:
 //   the manager - the holder of SubstructureRedirect on the root -
 //   sees the whole tree, fvwm and taskbars need it
-//   process names listed in X12_BRIDGE_GRANTS get the same full view
+//   executable paths listed in X12_BRIDGE_GRANTS get the same full
+//   view (absolute paths matched against /proc/<pid>/exe, a process
+//   name alone is never trusted: comm is self-claimed)
 //   everyone else sees own windows plus windows of child processes,
 //   tracked through the peer credential of the unix socket and the
 //   /proc parent chain
@@ -37,6 +39,7 @@
 #endif
 
 #include <stdio.h>
+#include <fcntl.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
@@ -78,23 +81,18 @@ extern int ProcSendEvent(ClientPtr client);
 
 #include "x12-isolate.h"
 
-// DIX zeroes this storage for each connection, even on slot reuse.
+// per client isolation state, keyed by the client index. pids are
+// resolved lazily on the first lookup so the table needs no connect
+// hook, dead entries die with the client slot
 struct iso_client {
     pid_t pid;              // peer pid of the unix socket, 0 = unknown
+    unsigned long long starttime; // /proc/<pid>/stat field 22
     int resolved;
-    int group_checked, grouped;
-    int grant_env;          // the process name is in X12_BRIDGE_GRANTS
+    int grant_env;          // the executable path is in X12_BRIDGE_GRANTS
     int grant_mgr;          // holds SubstructureRedirect on the root
 };
 
-static DevPrivateKeyRec iso_key;
-
-// pid to ppid pairs so the process tree walk stays cheap
-struct iso_pp {
-    pid_t pid;
-    pid_t ppid;
-};
-static struct iso_pp iso_pp[64];
+static struct iso_client iso_clients[MAXCLIENTS];
 
 // the wrapped request procs
 static int (*orig_query_tree)(ClientPtr);
@@ -104,7 +102,7 @@ static int desktop_coords;
 // Application cookies group sibling X11 connections. Capture-enabled
 // launches get their own group, distinct from an ordinary app launch.
 #define X12_COOKIE_BYTES 16
-#define X12_APP_GROUPS 1024
+#define X12_APP_GROUPS 8
 static unsigned char app_keys[X12_APP_GROUPS][X12_COOKIE_BYTES];
 static unsigned char share_keys[X12_APP_GROUPS][X12_COOKIE_BYTES];
 static unsigned char obs_key[1][X12_COOKIE_BYTES];
@@ -136,8 +134,6 @@ has_cookie(const void *cookie, const unsigned char keys[][X12_COOKIE_BYTES],
     return 0;
 }
 
-static struct iso_client *iso_client(ClientPtr client);
-
 static int
 same_app(ClientPtr a, ClientPtr b)
 {
@@ -145,14 +141,9 @@ same_app(ClientPtr a, ClientPtr b)
         AuthorizationIDOfClient(a) != AuthorizationIDOfClient(b))
         return 0;
 
-    struct iso_client *ic = iso_client(a);
-    if (!ic->group_checked) {
-        const void *cookie = client_cookie(a);
-        ic->grouped = has_cookie(cookie, app_keys, app_count) ||
-                      has_cookie(cookie, share_keys, share_count);
-        ic->group_checked = 1;
-    }
-    return ic->grouped;
+    const void *cookie = client_cookie(a);
+    return has_cookie(cookie, app_keys, app_count) ||
+           has_cookie(cookie, share_keys, share_count);
 }
 
 static int
@@ -164,10 +155,35 @@ capture_client(ClientPtr client)
            has_cookie(cookie, share_keys, share_count);
 }
 
+// requests that read root pixels: copying the root into a pixmap,
+// GetImage on it, its shm variant and the damage stream over it
+static int
+root_pixel_op(ClientPtr client)
+{
+    ExtensionEntry *shm, *damage;
+
+    if (client->majorOp == X_GetImage || client->majorOp == X_CopyArea ||
+        client->majorOp == X_CopyPlane) {
+        return 1;
+    }
+    damage = CheckExtension("DAMAGE");
+    if (damage && client->majorOp == damage->base &&
+        client->minorOp == X_DamageCreate) {
+        return 1;
+    }
+    shm = CheckExtension("MIT-SHM");
+    return shm && client->majorOp == shm->base &&
+           client->minorOp == X_ShmGetImage;
+}
+
 static int
 capture_root_access(ClientPtr client)
 {
     if (!obs_count && !share_count) return 0;
+    /* Screenshot tools commonly copy the root to their own pixmap before
+     * reading it. Keep this limited to capture-authorized clients. */
+    if (client->majorOp == X_CopyArea || client->majorOp == X_CopyPlane)
+        return capture_client(client);
     if (client->majorOp != X_GetImage) {
         ExtensionEntry *shm = CheckExtension("MIT-SHM");
         ExtensionEntry *damage = CheckExtension("DAMAGE");
@@ -236,33 +252,96 @@ iso_peer_pid(ClientPtr client)
     return cred.pid;
 }
 
-// the process name lives in /proc/pid/comm, short and newline capped
-static int
-iso_granted(pid_t pid)
+// starttime of a pid from /proc/<pid>/stat, field 22. the comm in
+// parentheses may contain spaces and parens, so the fields are
+// counted from the last ')': state is the first token after it and
+// starttime is the 20th token from there (fields 3..22)
+static unsigned long long
+iso_pid_start(pid_t pid)
 {
-    const char *env = getenv("X12_BRIDGE_GRANTS");
-    char path[64], comm[64];
+    char path[64], buf[1024];
     FILE *f;
+    char *end;
+    const char *p;
+    int tok;
 
-    if (!env || !*env || pid <= 0) {
+    if (pid <= 0) {
         return 0;
     }
-    snprintf(path, sizeof(path), "/proc/%d/comm", (int)pid);
+    snprintf(path, sizeof(path), "/proc/%d/stat", (int)pid);
     f = fopen(path, "r");
     if (!f) {
         return 0;
     }
-    if (!fgets(comm, sizeof(comm), f)) {
-        fclose(f);
+    size_t n = fread(buf, 1, sizeof(buf) - 1, f);
+    fclose(f);
+    if (!n) {
         return 0;
     }
-    fclose(f);
-    comm[strcspn(comm, "\n")] = 0;
+    buf[n] = 0;
+    end = strrchr(buf, ')');
+    if (!end || !end[1]) {
+        return 0;
+    }
+    p = end + 2;
+    for (tok = 0; tok < 19; tok++) {
+        while (*p == ' ') {
+            p++;
+        }
+        if (!*p) {
+            return 0;
+        }
+        while (*p && *p != ' ') {
+            p++;
+        }
+    }
+    while (*p == ' ') {
+        p++;
+    }
+    return strtoull(p, NULL, 10);
+}
+
+// a grant names an executable by absolute path, never by process
+// name: /proc/<pid>/comm is whatever the process claims through
+// prctl, /proc/<pid>/exe is the file the kernel actually runs
+static int
+iso_granted(pid_t pid)
+{
+    const char *env = getenv("X12_BRIDGE_GRANTS");
+    char proc_path[64], exe[PATH_MAX];
+    ssize_t len;
+
+    if (!env || !*env || pid <= 0) {
+        return 0;
+    }
+    snprintf(proc_path, sizeof(proc_path), "/proc/%d/exe", (int)pid);
+    len = readlink(proc_path, exe, sizeof(exe) - 1);
+    if (len <= 0) {
+        return 0;
+    }
+    exe[len] = 0;
+    const char *deleted = " (deleted)";
+    size_t exe_len = strlen(exe);
+    size_t del_len = strlen(deleted);
+    if (exe_len > del_len && !strcmp(exe + exe_len - del_len, deleted)) {
+        exe[exe_len - del_len] = 0;
+    }
     for (const char *p = env; *p; ) {
         const char *e = strchr(p, ',');
         size_t n = e ? (size_t)(e - p) : strlen(p);
-        if (n == strlen(comm) && !strncmp(p, comm, n)) {
-            return 1;
+        if (n && p[0] == '/') {
+            char entry[PATH_MAX];
+            if (n >= sizeof(entry)) {
+                entry[0] = 0;
+            } else {
+                memcpy(entry, p, n);
+                entry[n] = 0;
+            }
+            char resolved[PATH_MAX];
+            const char *want = realpath(entry, resolved) ? resolved : entry;
+            if (!strcmp(want, exe)) {
+                return 1;
+            }
         }
         if (!e) {
             break;
@@ -284,11 +363,6 @@ iso_ppid(pid_t pid)
     if (pid <= 1) {
         return 0;
     }
-    for (int i = 0; i < 64; i++) {
-        if (iso_pp[i].pid == pid && iso_pp[i].ppid > 0) {
-            return iso_pp[i].ppid;
-        }
-    }
     snprintf(path, sizeof(path), "/proc/%d/stat", (int)pid);
     f = fopen(path, "r");
     if (!f) {
@@ -303,9 +377,6 @@ iso_ppid(pid_t pid)
     if (!rp || sscanf(rp + 1, " %*c %d", &ppid) != 1) {
         return 0;
     }
-    struct iso_pp *slot = &iso_pp[((unsigned)pid ^ ((unsigned)pid >> 6)) & 63];
-    slot->pid = pid;
-    slot->ppid = (pid_t)ppid;
     return (pid_t)ppid;
 }
 
@@ -331,11 +402,28 @@ iso_is_descendant(pid_t pid, pid_t ancestor)
 static struct iso_client *
 iso_client(ClientPtr client)
 {
-    struct iso_client *ic = dixLookupPrivate(&client->devPrivates, &iso_key);
-    if (!ic->resolved) {
-        ic->pid = iso_peer_pid(client);
-        ic->grant_env = iso_granted(ic->pid);
-        ic->resolved = 1;
+    int idx = client->index;
+    struct iso_client *ic;
+
+    if (idx < 0 || idx >= MAXCLIENTS) {
+        return NULL;
+    }
+    ic = &iso_clients[idx];
+    {
+        // the client table recycles slots: a fresh connection must
+        // never inherit the grant of the dead one it replaced. the
+        // starttime settles pid reuse: the same pid number recycled
+        // by an unrelated process must re-resolve its grant
+        pid_t pid = iso_peer_pid(client);
+        unsigned long long starttime = iso_pid_start(pid);
+        if (!ic->resolved || ic->pid != pid ||
+            (starttime && ic->starttime != starttime)) {
+            ic->resolved = 1;
+            ic->pid = pid;
+            ic->starttime = starttime;
+            ic->grant_env = iso_granted(pid);
+            ic->grant_mgr = 0;
+        }
     }
     return ic;
 }
@@ -374,6 +462,9 @@ iso_window_visible(ClientPtr client, WindowPtr w)
     if (w->parent == NULL) {
         return 1;               // the root, special cased per request
     }
+    if (iso_view_all(client)) {
+        return 1;
+    }
     int owner = CLIENT_ID(w->drawable.id);
     if (owner == 0) {
         return 1;               // server minted windows
@@ -381,7 +472,6 @@ iso_window_visible(ClientPtr client, WindowPtr w)
     if (owner == client->index) {
         return 1;
     }
-    if (iso_view_all(client)) return 1;
     if (owner>0 && owner<MAXCLIENTS && same_app(client,clients[owner])) return 1;
     pid_t owner_pid = iso_pid_of_index(owner);
     if (owner_pid == 0 || client->index < 0) {
@@ -487,8 +577,15 @@ rescue_peer(ClientPtr client)
     if (!base || (base-file)+sizeof("/x12-rescue") > sizeof(file)) return 0;
     strcpy(base,"/x12-rescue");
     snprintf(peer,sizeof(peer),"/proc/%ld/exe",(long)iso_peer_pid(client));
-    return stat(file,&expected)==0 && stat(peer,&actual)==0 &&
-           expected.st_dev==actual.st_dev && expected.st_ino==actual.st_ino;
+    int expected_fd = open(file, O_PATH | O_CLOEXEC);
+    if (expected_fd < 0) return 0;
+    int peer_fd = open(peer, O_PATH | O_CLOEXEC);
+    int match = peer_fd >= 0 && fstat(expected_fd, &expected) == 0 &&
+                fstat(peer_fd, &actual) == 0 && expected.st_dev == actual.st_dev &&
+                expected.st_ino == actual.st_ino;
+    if (peer_fd >= 0) close(peer_fd);
+    close(expected_fd);
+    return match;
 }
 
 // A conversion authorizes the current selection owner to answer on
@@ -505,8 +602,6 @@ struct conversion {
     TimeStamp change;
 };
 
-static Atom dnd_atom(const char *name);
-
 static int
 iso_convert(ClientPtr client)
 {
@@ -517,8 +612,7 @@ iso_convert(ClientPtr client)
     int rc = orig_convert(client);
     if (rc != Success || CLIENT_ID(stuff->requestor) != client->index ||
         (stuff->selection != XA_PRIMARY &&
-         stuff->selection != MakeAtom("CLIPBOARD",9,FALSE) &&
-         stuff->selection != dnd_atom("XdndSelection")) ||
+         stuff->selection != MakeAtom("CLIPBOARD",9,FALSE)) ||
         dixLookupWindow(&w,stuff->requestor,client,DixSetAttrAccess) != Success ||
         dixLookupSelection(&sel,stuff->selection,client,DixReadAccess) != Success ||
         !sel->window) return rc;
@@ -583,157 +677,6 @@ conversion_reply(ClientPtr client, WindowPtr w)
     return NULL;
 }
 
-// Drag and drop (XDND). Peers are cloaked from each other, so a drag gets a
-// short lived window into the tree. A drag source is the XdndSelection owner
-// that holds the pointer grab while a button is physically down. The target it
-// sends XdndEnter to becomes its peer until XdndFinished or the timeout.
-#define DND_GRACE_MS 30000
-
-static struct {
-    int source, target;         // client indexes, 0 = no session
-    pid_t source_pid, target_pid;
-    Window source_window, target_window;
-    CARD32 expires;
-} dnd;
-
-static Atom
-dnd_atom(const char *name)
-{
-    return MakeAtom(name, strlen(name), TRUE);
-}
-
-static int
-dnd_dragging(ClientPtr client)
-{
-    Selection *sel;
-    DeviceIntPtr mouse = PickPointer(client);
-    GrabPtr grab = mouse ? mouse->deviceGrab.grab : NULL;
-
-    if (!desktop_coords || !grab || CLIENT_ID(grab->resource) != client->index ||
-        !mouse->button || !mouse->button->buttonsDown) {
-        return 0;
-    }
-    return dixLookupSelection(&sel, dnd_atom("XdndSelection"), serverClient,
-                              DixReadAccess) == Success &&
-        sel->client == client;
-}
-
-static int
-dnd_session(void)
-{
-    return dnd.source && (INT32)(dnd.expires - GetTimeInMillis()) > 0 &&
-        iso_pid_of_index(dnd.source) == dnd.source_pid &&
-        iso_pid_of_index(dnd.target) == dnd.target_pid;
-}
-
-// requests that only read where a window is, never what it shows
-static int
-dnd_geometry_request(ClientPtr client, Mask access)
-{
-    ExtensionEntry *shape = CheckExtension("SHAPE");
-
-    switch (client->majorOp) {
-    case X_QueryTree:
-    case X_GetGeometry:
-    case X_GetWindowAttributes:
-    case X_TranslateCoords:
-    case X_QueryPointer:
-        return 1;
-    case X_ChangeWindowAttributes: {
-        xChangeWindowAttributesReq *q = client->requestBuffer;
-        return client->req_len == sizeof(*q) / 4 + 1 &&
-            q->valueMask == CWEventMask &&
-            !(*(CARD32 *)(q + 1) & ~(StructureNotifyMask | PropertyChangeMask));
-    }
-    default:
-        // SHAPE rectangle queries of the toolkit window cache
-        return shape && client->majorOp == shape->base && access == DixGetAttrAccess;
-    }
-}
-
-static int
-dnd_property_request(ClientPtr client, const char *const *names)
-{
-    xGetPropertyReq *q = client->requestBuffer;
-
-    if (client->majorOp != X_GetProperty ||
-        client->req_len != sizeof(*q) / 4 || q->delete) {
-        return 0;
-    }
-    for (; *names; names++) {
-        if (q->property == dnd_atom(*names)) {
-            return 1;
-        }
-    }
-    return 0;
-}
-
-static int
-dnd_message(ClientPtr client, const char *const *names)
-{
-    xSendEventReq *q = client->requestBuffer;
-
-    if (client->majorOp != X_SendEvent || client->req_len != sizeof(*q) / 4 ||
-        q->event.u.u.type != ClientMessage || q->event.u.u.detail != 32 ||
-        q->propagate || q->eventMask) {
-        return 0;
-    }
-    for (; *names; names++) {
-        if (q->event.u.clientMessage.u.l.type == dnd_atom(*names)) {
-            return 1;
-        }
-    }
-    return 0;
-}
-
-static int
-dnd_allows(ClientPtr client, WindowPtr w, Mask access)
-{
-    static const char *const find[] = {"WM_STATE", "XdndAware", "XdndProxy", NULL};
-    static const char *const read[] = {"XdndTypeList", "XdndActionList",
-        "XdndActionDescription", "WM_STATE", NULL};
-    static const char *const out[] = {"XdndEnter", "XdndPosition", "XdndLeave",
-        "XdndDrop", NULL};
-    static const char *const back[] = {"XdndStatus", "XdndFinished", NULL};
-    static const char *const enter[] = {"XdndEnter", NULL};
-    static const char *const finished[] = {"XdndFinished", NULL};
-    int owner = CLIENT_ID(w->drawable.id);
-    int dragging = dnd_dragging(client);
-
-    if (dragging) {
-        if (dnd_geometry_request(client, access) ||
-            dnd_property_request(client, find)) {
-            return 1;
-        }
-        if (dnd_message(client, enter) && owner > 0 && owner < MAXCLIENTS) {
-            xSendEventReq *q = client->requestBuffer;
-            dnd.source = client->index;
-            dnd.source_pid = iso_pid_of_index(client->index);
-            dnd.source_window = q->event.u.clientMessage.u.l.longs0;
-            dnd.target = owner;
-            dnd.target_pid = iso_pid_of_index(owner);
-            dnd.target_window = w->drawable.id;
-            dnd.expires = GetTimeInMillis() + DND_GRACE_MS;
-        }
-    }
-    if (!dnd_session()) {
-        return 0;
-    }
-    if (client->index == dnd.source && w->drawable.id == dnd.target_window) {
-        return dnd_message(client, out);
-    }
-    if (client->index == dnd.target && w->drawable.id == dnd.source_window &&
-        owner == dnd.source) {
-        if (dnd_message(client, finished)) {
-            dnd.source = 0;
-            return 1;
-        }
-        return dnd_message(client, back) || dnd_property_request(client, read) ||
-            dnd_geometry_request(client, access);
-    }
-    return 0;
-}
-
 // the lookup cloak: every window lookup of dix funnels through this
 // hook with the access mode the request asked for
 static void
@@ -754,13 +697,22 @@ iso_resource(CallbackListPtr *pcbl, void *priv, void *data)
     w = (WindowPtr)rec->res;
 
     if (client->majorOp == X_SendEvent && iso_send_channel(client, w)) {
-        if (desktop_coords && w->parent) dnd_allows(client, w, rec->access_mode);
         return;
     }
 
     if (w->parent == NULL) {
         // the root stays visible, but screen reads and root grabs are
-        // privileges the manager holds
+        // privileges the manager holds. root pixels stay manager or
+        // capture-cookie even for an env-granted client: seeing the
+        // tree is not reading the screen
+        {
+            struct iso_client *ic = iso_client(client);
+            if ((rec->access_mode & DixReadAccess) && root_pixel_op(client) &&
+                !(ic && ic->grant_mgr) && !capture_client(client)) {
+                rec->status = BadAccess;
+                return;
+            }
+        }
         if (!iso_view_all(client)) {
             if ((rec->access_mode & DixReadAccess) && !capture_root_access(client)) {
                 rec->status = BadAccess;
@@ -815,8 +767,7 @@ iso_resource(CallbackListPtr *pcbl, void *priv, void *data)
         if (ic && owner > 1 && iso_is_descendant(ic->pid, owner)) return;
     }
     if (desktop_coords && orig_convert && conversion_reply(client,w)) return;
-    if (!iso_window_visible(client, w) &&
-        !(desktop_coords && dnd_allows(client, w, rec->access_mode))) {
+    if (!iso_window_visible(client, w)) {
         // BadValue maps to the type error value, BadWindow for windows
         rec->status = BadValue;
     }
@@ -842,7 +793,7 @@ iso_query_tree(ClientPtr client)
 
     pHead = RealChildHead(pWin);
     for (pChild = pWin->lastChild; pChild != pHead; pChild = pChild->prevSib) {
-        if (iso_window_visible(client, pChild) || dnd_dragging(client)) {
+        if (iso_window_visible(client, pChild)) {
             n++;
         }
     }
@@ -854,7 +805,7 @@ iso_query_tree(ClientPtr client)
         }
         for (pChild = pWin->lastChild; pChild != pHead;
              pChild = pChild->prevSib) {
-            if (iso_window_visible(client, pChild) || dnd_dragging(client)) {
+            if (iso_window_visible(client, pChild)) {
                 ids[i++] = pChild->drawable.id;
             }
         }
@@ -931,7 +882,7 @@ iso_query_pointer(ClientPtr client)
     };
 
     if ((ic && (ic->grant_env || ic->grant_mgr)) ||
-        (!pWin->parent && capture_client(client)) || dnd_dragging(client)) {
+        (!pWin->parent && capture_client(client))) {
         show = 1;               // the manager answer is the true one
     }
     else if (desktop_coords && pSprite->hot.pScreen == pWin->drawable.pScreen &&
@@ -979,7 +930,7 @@ iso_query_pointer(ClientPtr client)
     if (show) {
         rep.sameScreen = xTrue;
         rep.mask = event_get_corestate(mouse, keyboard);
-        if ((ic && (ic->grant_env || ic->grant_mgr)) || dnd_dragging(client)) {
+        if (ic && (ic->grant_env || ic->grant_mgr)) {
             rep.winX = pSprite->hot.x - pWin->drawable.x;
             rep.winY = pSprite->hot.y - pWin->drawable.y;
             rep.rootX = pSprite->hot.x;
@@ -1078,7 +1029,7 @@ iso_translate_coords(ClientPtr client)
                                         x - pWin->drawable.x,
                                         y - pWin->drawable.y, &box))
                 ) {
-                if (iso_window_visible(client, pWin) || dnd_dragging(client)) {
+                if (iso_window_visible(client, pWin)) {
                     rep.child = pWin->drawable.id;
                 }
                 pWin = (WindowPtr)NULL;
@@ -1346,9 +1297,7 @@ x12_isolate_init(void)
     obs_count = load_cookies("X12_CAPTURE_COOKIE", obs_key, 1);
     app_count = load_cookies("X12_APP_COOKIES", app_keys, X12_APP_GROUPS);
     share_count = load_cookies("X12_SHARE_COOKIES", share_keys, X12_APP_GROUPS);
-    if (!dixRegisterPrivateKey(&iso_key, PRIVATE_CLIENT, sizeof(struct iso_client)))
-        FatalError("X12: cannot allocate client isolation state");
-    memset(iso_pp, 0, sizeof(iso_pp));
+    memset(iso_clients, 0, sizeof(iso_clients));
 
     orig_convert=NULL;
     if (desktop_coords && dixRegisterPrivateKey(&conversion_key,PRIVATE_WINDOW,

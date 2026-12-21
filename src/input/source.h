@@ -18,8 +18,8 @@
 //   button <1|2|3> <press|release>
 //   key <code> <press|release>
 //   axis <vertical|horizontal> <value>
-// a writer that goes away does not kill the source, it reopens and
-// keeps listening
+// Regular files are consumed once, including a final line without a newline.
+// A FIFO writer can disconnect and reconnect; the source reopens it.
 int x12_input_file_open(const char *path);
 int x12_input_file_fill(struct pollfd *pfds, int max);
 void x12_input_file_pump(const struct pollfd *pfds, int count);
@@ -32,6 +32,8 @@ void x12_input_file_pump(const struct pollfd *pfds, int count);
 int x12_evdev_add(const char *path);
 int x12_evdev_fill(struct pollfd *pfds, int max);
 void x12_evdev_pump(const struct pollfd *pfds, int count);
+// Drop incomplete reports on a seat pause without moving the pointer.
+void x12_evdev_reset(void);
 
 // libinput source: a udev seat feeds the same router queue, pointer
 // deltas and absolute positions, buttons, keys, wheel notches and the

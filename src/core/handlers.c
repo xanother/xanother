@@ -7,6 +7,7 @@
 #include "output.h"
 
 #include <stdlib.h>
+#include <fcntl.h>
 #include <string.h>
 #include <unistd.h>
 
@@ -56,44 +57,64 @@ static const struct bind_rule *rule_by_name(const char *name) {
     return 0;
 }
 
+static int token_equal(const char *given, size_t given_len,
+                       const char *expected) {
+    size_t expected_len = strlen(expected);
+    uint8_t diff = (uint8_t)(given_len != expected_len);
+    size_t n = given_len < expected_len ? given_len : expected_len;
+    for (size_t i = 0; i < n; i++) {
+        diff |= (uint8_t)(given[i] ^ (uint8_t)expected[i]);
+    }
+    return diff == 0;
+}
+
 static int handle_hello(struct x12_conn *c, uint32_t object, const x12_arg *args) {
     if (args[0].u64 != X12_IDL_FORMAT) {
         x12_conn_error(c, X12_ERROR_CODE_BAD_VALUE, object);
         return 0;
     }
-    // session policy is a server decision, the skeleton grants seat and
-    // output info but never screencopy. over the network the seat is an
-    // explicit opt-in: a remote peer must not take the keyboard and the
-    // pointer by just connecting, X12_NET_SEAT=1 turns it back on
-    uint32_t caps[2] = { X12_CAPABILITY_SEAT, X12_CAPABILITY_OUTPUT_INFO };
-    size_t n_caps = 2;
-    c->caps = (1u << X12_CAPABILITY_SEAT) | (1u << X12_CAPABILITY_OUTPUT_INFO);
+    // unix transports authenticate at accept time through the peer
+    // uid, network transports present the shared token from the
+    // server environment. no token on the server means no session:
+    // the listener refuses to start in that state, this is the
+    // second lock on the same door
     if (c->net) {
-        const char *allow = getenv("X12_NET_SEAT");
-        if (!allow || strcmp(allow, "1") != 0) {
-            n_caps = 1;
-            caps[0] = X12_CAPABILITY_OUTPUT_INFO;
-            c->caps = 1u << X12_CAPABILITY_OUTPUT_INFO;
-            fprintf(stderr, "x12-server: network client gets no seat, X12_NET_SEAT=1 allows it\n");
+        const char *expected = getenv("X12_AUTH_TOKEN");
+        if (!expected || !*expected ||
+            !token_equal(args[2].str, args[2].str_len, expected)) {
+            fprintf(stderr,
+                    "x12-server: refusing unauthenticated network client (fd %d)\n",
+                    c->fd);
+            x12_conn_error(c, X12_ERROR_CODE_BAD_VALUE, object);
+            // kill, not just -1: the frame stays buffered and the
+            // main loop would re-dispatch it forever otherwise
+            x12_conn_kill(c, "authentication failed");
+            return -1;
         }
     }
+    c->authed = 1;
+    // session policy is a server decision, the skeleton grants seat and
+    // output info but never screencopy
+    uint32_t caps[2] = { X12_CAPABILITY_SEAT, X12_CAPABILITY_OUTPUT_INFO };
+    c->caps = (1u << X12_CAPABILITY_SEAT) | (1u << X12_CAPABILITY_OUTPUT_INFO);
     x12_arg w[2] = {
-        { .array = (const uint8_t *)caps, .array_len = (uint32_t)n_caps },
+        { .array = (const uint8_t *)caps, .array_len = 2 },
         { .u64 = X12_CORE_VERSION },
     };
     if (x12_conn_event(c, x12_iface_find("x12_connection"), "welcome",
                        X12_OBJ_ID_CONNECTION, w, 2) != 0) {
         return -1;
     }
-    // the token keeps this session findable after a disconnect, a
-    // minting failure means no session at all and nothing is parked
+    // the token keeps this session findable after a disconnect
     uint64_t token = x12_conn_mint_session(c);
-    if (token != 0) {
-        x12_arg st[1] = { { .u64 = token } };
-        if (x12_conn_event(c, x12_iface_find("x12_connection"), "session",
-                           X12_OBJ_ID_CONNECTION, st, 1) != 0) {
-            return -1;
-        }
+    if (!token) {
+        x12_conn_kill(c, "session token generation failed");
+        return -1;
+    }
+    x12_arg st[1] = { { .u64 = token } };
+    if (x12_conn_event(c, x12_iface_find("x12_connection"), "session",
+                       X12_OBJ_ID_CONNECTION, st, 1) != 0) {
+        return -1;
     }
     // the client learns the global set from registry.global events, one
     // per advertised instance
@@ -168,6 +189,12 @@ int x12_handle_connection(struct x12_conn *c, uint32_t object,
         return -1;
     }
     if (strcmp(msg->name, "resume") == 0) {
+        // a network resume rides on an authenticated hello first: the
+        // resume token alone must never be the only credential
+        if (c->net && !c->authed) {
+            x12_conn_error(c, X12_ERROR_CODE_BAD_VALUE, object);
+            return 0;
+        }
         struct x12_conn *p = x12_conn_resume(c, args[0].u64);
         if (!p) {
             x12_conn_error(c, X12_ERROR_CODE_BAD_VALUE, object);
@@ -180,6 +207,7 @@ int x12_handle_connection(struct x12_conn *c, uint32_t object,
         x12_arg st[1] = { { .u64 = token } };
         x12_conn_event(p, x12_iface_find("x12_connection"), "session",
                        X12_OBJ_ID_CONNECTION, st, 1);
+        x12_selection_resync(p);
         x12_conn_kill(c, "session resumed");
         return -1;
     }
@@ -240,8 +268,9 @@ static int handle_bind(struct x12_conn *c, uint32_t object, const x12_arg *args)
     // a fresh buffer manager announces the formats it composites on
     if (rule->kind == OBJ_BUFFER_MANAGER) {
         const x12_iface_desc *bm = x12_iface_find("x12_buffer_manager");
-        uint32_t formats[2] = { X12_FORMAT_XRGB8888, X12_FORMAT_ARGB8888 };
-        for (size_t i = 0; i < 2; i++) {
+        uint32_t formats[] = { X12_FORMAT_XRGB8888, X12_FORMAT_ARGB8888, X12_FORMAT_PQ10 };
+        size_t count = x12_backend->hdr_active && x12_backend->hdr_active() ? 3 : 2;
+        for (size_t i = 0; i < count; i++) {
             x12_arg f[1] = { { .u64 = formats[i] } };
             if (x12_conn_event(c, bm, "format", id, f, 1) != 0) {
                 return -1;
@@ -600,13 +629,18 @@ static int make_keymap_fd(uint32_t *size_out) {
     int fd = -1;
     size_t len = text ? strlen(text) : 0;
     if (len > 0) {
-        fd = memfd_create("x12-keymap", MFD_CLOEXEC);
+        fd = memfd_create("x12-keymap", MFD_CLOEXEC | MFD_ALLOW_SEALING);
         if (fd >= 0) {
             if (ftruncate(fd, (off_t)len) == 0 &&
                 write(fd, text, len) == (ssize_t)len) {
                 // the file offset is shared with the receiver
-                lseek(fd, 0, SEEK_SET);
-                *size_out = (uint32_t)len;
+                if (lseek(fd, 0, SEEK_SET) >= 0 &&
+                    fcntl(fd, F_ADD_SEALS, F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_WRITE | F_SEAL_SEAL) == 0)
+                    *size_out = (uint32_t)len;
+                else {
+                    close(fd);
+                    fd = -1;
+                }
             } else {
                 close(fd);
                 fd = -1;
@@ -642,14 +676,8 @@ static void announce_keyboard(struct x12_conn *c, uint32_t kb_id) {
 // it; a zero scale cannot reach here, set_scale refuses it
 static void surface_logical(const struct x12_surface_state *s, uint32_t *w,
                             uint32_t *h) {
-    uint32_t sc = s->current_scale ? s->current_scale : 256;
-    // widened first: a hostile buffer size times the scale fraction
-    // wrapped the 32 bit math and produced garbage geometry. the result
-    // is clamped to a size no screen could ever need
-    uint64_t lw = ((uint64_t)s->current.width * 256u + sc / 2) / sc;
-    uint64_t lh = ((uint64_t)s->current.height * 256u + sc / 2) / sc;
-    *w = lw > (1u << 24) ? (1u << 24) : (uint32_t)lw;
-    *h = lh > (1u << 24) ? (1u << 24) : (uint32_t)lh;
+    *w = x12_logical_extent(s->current.width, s->current_scale);
+    *h = x12_logical_extent(s->current.height, s->current_scale);
 }
 
 // the screen a fullscreen window takes: a fresh map lands on the

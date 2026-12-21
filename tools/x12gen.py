@@ -233,8 +233,9 @@ def gen_tables_c(root):
     enums = collect_enums(root)
     enum_index = {name: i for i, (name, _) in enumerate(enums)}
     for idx, (name, symbols) in enumerate(enums):
+        quoted = ", ".join(f'"{symbol}"' for symbol in symbols)
         out.append("static const char *const "
-                   f"x12_enum_syms_{idx}[] = {{ {', '.join(f'\"{s}\"' for s in symbols)} }};")
+                   f"x12_enum_syms_{idx}[] = {{ {quoted} }};")
     out.append("")
     out.append("const x12_enum_desc x12_enums[] = {")
     for idx, (name, symbols) in enumerate(enums):

@@ -24,7 +24,6 @@
 #include <sys/un.h>
 #include <unistd.h>
 
-#define X12C_MAX_PROXIES 256
 #define X12C_MAX_BINDS 16
 #define X12C_MAX_OUTPUTS 8
 #define X12C_MAX_FDS 32
@@ -49,6 +48,7 @@ struct x12c {
     int n_binds;
     int n_outputs;
     uint8_t out[X12C_OUT_CAP];
+    uint8_t scratch[X12C_OUT_CAP];
     size_t out_len;
     int out_fds[X12C_MAX_FDS];
     size_t n_out_fds;
@@ -79,15 +79,14 @@ static int encode_into(struct x12c *c, const char *iface_name,
     if (!iface || !m) {
         return -1;
     }
-    static uint8_t scratch[X12C_OUT_CAP];
     size_t len = 0;
     if (x12_encode(iface, m, object, 0, args, nargs,
-                   scratch, sizeof scratch, &len) != X12_OK) {
+                   c->scratch, sizeof c->scratch, &len) != X12_OK) {
         return -1;
     }
     size_t wrapped = x12_net_wrap(c->net, c->out + c->out_len,
                                   sizeof c->out - c->out_len,
-                                  scratch, len);
+                                  c->scratch, len);
     if (wrapped == 0) {
         return -1;
     }
@@ -170,8 +169,14 @@ x12c *x12c_connect(const char *path, x12c_handler handler) {
     c->proxies[2].id = 2;
     c->proxies[2].iface = x12_iface_find("x12_registry");
 
-    x12_arg hello[2] = { { .u64 = X12_IDL_FORMAT }, { .u64 = 0 } };
-    if (encode_into(c, "x12_connection", "hello", 1, hello, 2) != 0 ||
+    const char *auth_token = getenv("X12_AUTH_TOKEN");
+    if (!auth_token) {
+        auth_token = "";
+    }
+    x12_arg hello[3] = { { .u64 = X12_IDL_FORMAT }, { .u64 = 0 },
+                         { .str = (const uint8_t *)auth_token,
+                           .str_len = (uint32_t)strlen(auth_token) } };
+    if (encode_into(c, "x12_connection", "hello", 1, hello, 3) != 0 ||
         flush_out(c) != 0) {
         x12_net_tls_free(c->tls);
         close(c->fd);
@@ -320,6 +325,7 @@ static void process_frame(struct x12c *c, const uint8_t *frame, size_t len) {
     c->last_event_ts = ts;
     if (strcmp(p->iface->name, "x12_registry") == 0 &&
         strcmp(m->name, "global") == 0) {
+        if (!args[0].str) return;
         if (args[0].str_len == strlen("x12_output") &&
             memcmp(args[0].str, "x12_output", args[0].str_len) == 0 &&
             c->n_outputs < X12C_MAX_OUTPUTS) {

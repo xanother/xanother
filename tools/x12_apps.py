@@ -20,8 +20,7 @@ APPS = {
     "steam": ("Steam", ("steam",), "com.valvesoftware.Steam"),
 }
 ELECTRON = ("discord", "signal", "code", "slack", "obsidian", "vesktop")
-APP_GROUPS = tuple(name for name in APPS if name != "obs")
-MAX_APP_GROUPS = 1024  # X12_APP_GROUPS in x12-isolate.c
+APP_GROUPS = (*ELECTRON, "steam")
 ELECTRON_X11 = "--ozone-platform=x11"
 # Xx12 uses RandR/Present for display timing. ANGLE's GLX OML queries on
 # this display can fail on every frame, so let Chromium use its X11 fallback.
@@ -30,7 +29,7 @@ FLATPAK_X11 = ("--socket=x11", "--nosocket=wayland", "--share=ipc")
 # GTK's XI2 scroll path in Firefox can stall after X11 focus changes.
 FIREFOX_X11 = {"MOZ_USE_XINPUT2": "0"}
 
-_DESKTOP_APPS = tuple(APPS)
+_DESKTOP_APPS = (*APP_GROUPS, "firefox", "telegram", "obs")
 _NATIVE_APP = {name: app for app in _DESKTOP_APPS for name in APPS[app][1]}
 _FLATPAK_APP = {APPS[app][2]: app for app in _DESKTOP_APPS}
 _DESKTOP_ARGUMENT = re.compile(r'"(?:\\.|[^"\\])*"|(?:\\.|[^\s"\\])+')
@@ -68,7 +67,7 @@ def steam_x11_command(command, tokens, args, executable):
     return command
 
 
-def desktop_exec(command, session_dir, fallback=None):
+def desktop_exec(command, session_dir):
     """Keep the original Exec arguments, including desktop field codes."""
     tokens = list(_DESKTOP_ARGUMENT.finditer(command))
     args = [token.group().strip('"') for token in tokens]
@@ -91,7 +90,7 @@ def desktop_exec(command, session_dir, fallback=None):
     else:
         index = executable
         app = _NATIVE_APP.get(name)
-    if not app and fallback is None:
+    if not app:
         return command
 
     env = []
@@ -103,22 +102,23 @@ def desktop_exec(command, session_dir, fallback=None):
         env = [f"{key}={value}" for key, value in qt_x11_environment(app, flatpak).items()]
     elif app == "firefox":
         env = [f"{key}={value}" for key, value in FIREFOX_X11.items()]
-    elif app == "steam" and not flatpak:
+    elif not flatpak:
         command = steam_x11_command(command, tokens, args, executable)
-    if flatpak and app:
+    if flatpak:
         start = tokens[index].start()
         options = " ".join((*FLATPAK_X11, *(f"--env={value}" for value in env)))
         command = f"{command[:start]}{options} {command[start:]}"
         env = []
-    cookie = "capture.auth" if app == "obs" else f"{app or fallback}.auth"
+    if app in ("firefox", "telegram"):
+        return " ".join(("/usr/bin/env", *env, command)) if env else command
+    cookie = "capture.auth" if app == "obs" else f"{app}.auth"
     authority = str(session_dir / cookie).replace("%", "%%")
     authority = re.sub(r'(["\x60$\\])', r'\\\1', authority).replace("\\", "\\\\")
     return " ".join(("/usr/bin/env", f'"XAUTHORITY={authority}"', *env, command))
 
 
 def install_app_desktops(menus, data_home, data_dirs, session_dir):
-    """Assign each otherwise unknown menu entry its own ordinary group."""
-    groups = []
+    """Write session-local copies of the supported desktop entries."""
     seen = {p.name for p in (data_home / "applications").glob("*.desktop")}
     for data_dir in data_dirs.split(":"):
         if not data_dir:
@@ -131,21 +131,9 @@ def install_app_desktops(menus, data_home, data_dirs, session_dir):
                 original = path.read_text(encoding="utf-8")
             except (OSError, UnicodeError):
                 continue
-            # Preserve D-Bus activation for unknown applications. The bus
-            # does not inherit Exec's environment. Never group bus clients.
-            # A terminal or file manager launches unrelated descendants.
-            # Keep process-tree isolation for those launchers.
-            launcher = re.search(r"^Categories=.*\b(?:TerminalEmulator|FileManager|System|Settings)\b|^Exec=.*\bexo-open --launch\b", original, re.M)
-            fallback = None
-            if (not launcher and len(groups) + len(APP_GROUPS) < MAX_APP_GROUPS and
-                    not re.search(r"^DBusActivatable=true$", original, re.M)):
-                fallback = f"menu-{len(groups)}"
             updated = re.sub(r"^Exec=(.*)$", lambda line: "Exec=" +
-                             desktop_exec(line[1], session_dir, fallback), original, flags=re.M)
+                             desktop_exec(line[1], session_dir), original, flags=re.M)
             if updated != original:
                 updated = re.sub(r"^DBusActivatable=true$", "DBusActivatable=false",
                                  updated, flags=re.M)
                 (menus / path.name).write_text(updated, encoding="utf-8")
-                if fallback and f'/{fallback}.auth"' in updated:
-                    groups.append(fallback)
-    return groups

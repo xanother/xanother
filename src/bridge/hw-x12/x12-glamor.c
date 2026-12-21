@@ -55,7 +55,6 @@ x12_glamor_card(void)
     return card_fd >= 0 && gbm_dev ? card_path : NULL;
 }
 static struct glamor_context glamor_ctx;
-static Bool native_fence_sync;
 static char *staging;
 static size_t staging_size;
 
@@ -253,7 +252,6 @@ x12_glamor_init(ScreenPtr pScreen)
         ErrorF("Xx12: gl core context refused, glamor off\n");
         return 0;
     }
-    native_fence_sync = epoxy_has_egl_extension(egl_dpy, "EGL_ANDROID_native_fence_sync");
     glamor_ctx.display = egl_dpy;
     glamor_ctx.ctx = egl_ctx;
     glamor_ctx.surface = EGL_NO_SURFACE;
@@ -305,7 +303,9 @@ x12_glamor_pump(PixmapPtr pix, RegionPtr rgn, unsigned char *pool)
             (*pScreen->GetImage)(&pix->drawable, x0, y0, cols, rows, ZPixmap, ~0L, dst);
             continue;
         }
+        if ((size_t)cols > SIZE_MAX / 4) return 0;
         size_t pitch = (size_t)cols * 4;
+        if ((size_t)rows > SIZE_MAX / pitch) return 0;
         size_t need = pitch * rows;
         if (need > staging_size) {
             char *next = realloc(staging, need);
@@ -342,7 +342,7 @@ x12_glamor_fence(void)
 {
     if (!x12_glamor_active) return -1;
     x12_glamor_make_current();
-    if (native_fence_sync) {
+    if (epoxy_has_egl_extension(egl_dpy, "EGL_ANDROID_native_fence_sync")) {
         EGLSyncKHR sync = eglCreateSyncKHR(egl_dpy, EGL_SYNC_NATIVE_FENCE_ANDROID, NULL);
         if (sync != EGL_NO_SYNC_KHR) {
             glFlush();
@@ -381,14 +381,12 @@ export_texture(PixmapPtr pix, int *fd, uint32_t *stride, uint64_t *modifier,
     if (!x12_glamor_active) {
         return 0;
     }
+    x12_glamor_make_current();
     glamor_pixmap_private *priv = glamor_get_pixmap_private(pix);
-    if (!priv || (priv->type != GLAMOR_TEXTURE_ONLY && priv->type != GLAMOR_TEXTURE_DRM) ||
-        priv->block_wcnt > 1 || priv->block_hcnt > 1 ||
+    if (!priv || priv->type != GLAMOR_TEXTURE_ONLY ||
         !priv->fbo || priv->fbo->tex == 0) {
         return 0;
     }
-    x12_glamor_make_current();
-
     // the mesa dmabuf export entry points are resolved lazily, a driver
     // without the extension answers null and the pump path carries on
     PFNEGLCREATEIMAGEKHRPROC create_image =
@@ -405,11 +403,9 @@ export_texture(PixmapPtr pix, int *fd, uint32_t *stride, uint64_t *modifier,
         ErrorF("Xx12: dmabuf export, entry points missing\n");
         return 0;
     }
-    // Exporting an existing GL texture must preserve its rendered pixels.
-    const EGLint attrs[] = {EGL_IMAGE_PRESERVED_KHR, EGL_TRUE, EGL_NONE};
     EGLImageKHR img = create_image(egl_dpy, egl_ctx, EGL_GL_TEXTURE_2D_KHR,
                                    (EGLClientBuffer) (uintptr_t) priv->fbo->tex,
-                                   attrs);
+                                   NULL);
     if (img == EGL_NO_IMAGE_KHR) {
         ErrorF("Xx12: dmabuf export, egl image from the screen texture "
                "refused\n");
@@ -541,16 +537,26 @@ x12_glamor_target_create(ScreenPtr pScreen, uint32_t w, uint32_t h,
     if (!x12_glamor_active || !gbm_dev || targets_live >= X12_SCANOUT_TARGETS)
         return 0;
     int slot = targets_live;
+    // The scanout target must stay consumable by whichever engine the
+    // server runs. A cpu-only server composites by mapping the dma-buf,
+    // which only a linear layout allows, so the target allocates linear.
+    // Where linear storage cannot back the blit fbo below (NVIDIA refuses
+    // to render into linear), the completeness check fails and the caller
+    // walks the session back to the shm pump, which is always linear.
     struct gbm_bo *bo = gbm_bo_create(gbm_dev, w, h, GBM_FORMAT_XRGB8888,
-                                       GBM_BO_USE_RENDERING | GBM_BO_USE_SCANOUT);
+                                       GBM_BO_USE_LINEAR);
     if (!bo) return 0;
     uint64_t mod = gbm_bo_get_modifier(bo);
+    // Linear storage was requested; some drivers report it as INVALID
+    // rather than LINEAR. Normalize so the wire carries a linear buffer
+    // the server can map. Any other modifier means the driver ignored
+    // the linear flag and handed back tiled storage we must not claim.
+    if (mod == 0x00ffffffffffffffULL)
+        mod = 0;
     uint32_t pitch = gbm_bo_get_stride(bo);
-    int explicit_mod = epoxy_has_egl_extension(egl_dpy,
-        "EGL_EXT_image_dma_buf_import_modifiers");
     if (gbm_bo_get_plane_count(bo) != 1 || gbm_bo_get_offset(bo, 0) != 0 ||
         gbm_bo_get_format(bo) != GBM_FORMAT_XRGB8888 || pitch < w*4 ||
-        mod == 0x00ffffffffffffffULL || (mod && !explicit_mod)) {
+        mod != 0) {
         gbm_bo_destroy(bo);
         return 0;
     }
@@ -637,11 +643,8 @@ x12_glamor_target_create(ScreenPtr pScreen, uint32_t w, uint32_t h,
 // the swap chain parks the freshly filled buffer on the surface and
 // moves the blit destination to the one the crtc just stopped reading
 void
-x12_glamor_target_flip(RegionPtr submitted)
+x12_glamor_target_flip(void)
 {
-    // A failed fence/pin/commit retries the same back buffer. Keep the
-    // intervening frame in its repair history until publication succeeds.
-    if (submitted) RegionCopy(&previous_damage, submitted);
     if (targets_live == X12_SCANOUT_TARGETS) {
         target_cur ^= 1;
     }
@@ -656,23 +659,18 @@ x12_glamor_target_current(void)
 // flips the damaged boxes of the screen texture into the scanout
 // target, the gl bottom up row order of the screen memory never reaches
 // the scanout which reads top down
-int
+void
 x12_glamor_target_blit(ScreenPtr pScreen, RegionPtr rgn)
 {
     PixmapPtr pix = pScreen->GetScreenPixmap(pScreen);
     if (!pix || !targets_live) {
-        return 0;
+        return;
     }
     glamor_pixmap_private *priv = glamor_get_pixmap_private(pix);
-    if (!priv || !priv->fbo || priv->fbo->tex == 0 || priv->block_wcnt > 1 || priv->block_hcnt > 1) {
-        return 0;
+    if (!priv || !priv->fbo || priv->fbo->tex == 0) {
+        return;
     }
     x12_glamor_make_current();
-    GLint read_fb, draw_fb;
-    glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &read_fb);
-    glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &draw_fb);
-    GLboolean scissor = glIsEnabled(GL_SCISSOR_TEST);
-    if (scissor) glDisable(GL_SCISSOR_TEST);
     if (screen_tex != priv->fbo->tex) {
         if (screen_fbo) {
             glDeleteFramebuffers(1, &screen_fbo);
@@ -681,7 +679,6 @@ x12_glamor_target_blit(ScreenPtr pScreen, RegionPtr rgn)
         glBindFramebuffer(GL_READ_FRAMEBUFFER, screen_fbo);
         glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
                                GL_TEXTURE_2D, priv->fbo->tex, 0);
-        memset(target_filled, 0, sizeof target_filled);
         screen_tex = priv->fbo->tex;
     }
     glBindFramebuffer(GL_READ_FRAMEBUFFER, screen_fbo);
@@ -699,20 +696,9 @@ x12_glamor_target_blit(ScreenPtr pScreen, RegionPtr rgn)
         RegionInit(&repair, NULL, 0);
         RegionUnion(&repair, rgn, &previous_damage);
     }
+    RegionCopy(&previous_damage, rgn);
     BoxPtr boxes = RegionRects(&repair);
     int n = RegionNumRects(&repair);
-    // Merge fragmented repairs only at >= 80% coverage. Sparse updates
-    // on separate heads must not trigger a desktop-sized blit.
-    if (n > 24) {
-        BoxPtr bounds = RegionExtents(&repair);
-        uint64_t area = 0;
-        for (int i = 0; i < n; i++)
-            area += (uint64_t)(boxes[i].x2 - boxes[i].x1) * (boxes[i].y2 - boxes[i].y1);
-        if (5 * area >= 4ULL * (bounds->x2 - bounds->x1) * (bounds->y2 - bounds->y1)) {
-            boxes = bounds;
-            n = 1;
-        }
-    }
     for (int i = 0; i < n; i++) {
         // glamor keeps pixmap row zero at gl row zero and the scanout
         // target reads its linear memory top down the same way, so the
@@ -725,12 +711,8 @@ x12_glamor_target_blit(ScreenPtr pScreen, RegionPtr rgn)
                           GL_COLOR_BUFFER_BIT, GL_NEAREST);
     }
     RegionUninit(&repair);
-    int ok = glGetError() == GL_NO_ERROR;
-    if (!ok) memset(target_filled, 0, sizeof target_filled);
-    if (scissor) glEnable(GL_SCISSOR_TEST);
-    glBindFramebuffer(GL_READ_FRAMEBUFFER, read_fb);
-    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, draw_fb);
-    return ok;
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
 }
 
 // reads a rectangle of the screen texture into a caller buffer of

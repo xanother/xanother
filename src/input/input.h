@@ -27,6 +27,7 @@ enum x12_input_kind {
     IN_BUTTON,
     IN_KEY,
     IN_AXIS,
+    IN_AXIS_STOP,
 };
 
 struct x12_input_event {
@@ -47,6 +48,8 @@ static inline int32_t x12_delta_fixed(double delta) {
 }
 
 void x12_input_push(const struct x12_input_event *e);
+// Latest queued pointer position shared by all physical input sources.
+uint64_t x12_input_latest_position(int32_t *x, int32_t *y);
 
 // drains the queue and routes events to seat clients, call once per loop
 void x12_input_dispatch(void);

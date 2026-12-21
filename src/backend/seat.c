@@ -81,13 +81,17 @@ static void seat_do_pause(struct x12_seat *s) {
 
 static void seat_do_resume(struct x12_seat *s) {
     if (!s->paused) {
-        return;
+        if (s->fd >= 0 && drmIsMaster(s->fd)) return;
+        // Quiesce the backend before attempting to recover a lost master.
+        seat_do_pause(s);
     }
     // logind reactivates the DRM file before sending ResumeDevice.
-    if (s->managed && (s->fd < 0 || !drmIsMaster(s->fd))) return;
+    if (!s->own_fd && (s->fd < 0 || !drmIsMaster(s->fd))) return;
     if (s->fd >= 0 && s->own_fd) {
         s->got_master = drmIsMaster(s->fd) || drmSetMaster(s->fd) == 0;
+        if (!s->got_master) return;
     }
+    if (s->fd < 0) return;
     s->paused = 0;
     fprintf(stderr, "seat: device resumed, master %s\n",
             s->own_fd ? (s->got_master ? "set" : "still busy") : "logind");
@@ -128,15 +132,16 @@ static int on_resume_signal(sd_bus_message *m, void *ud, sd_bus_error *err) {
     }
     // a taken fd replaces the old one, our own raw fd stays as it is
     // and just takes the master back
-    if (s->managed && !s->paused) return 0;
+    if (s->managed && !s->paused && s->fd >= 0 && drmIsMaster(s->fd)) return 0;
     if (!s->own_fd) {
-        int fresh = fcntl(fd, F_DUPFD_CLOEXEC, 0);
-        if (fresh >= 0) {
-            if (s->fd >= 0) {
-                close(s->fd);
-            }
-            s->fd = fresh;
+        int fresh = fcntl(fd, F_DUPFD_CLOEXEC, 3);
+        if (fresh < 0) {
+            if (!s->paused && (s->fd < 0 || !drmIsMaster(s->fd))) seat_do_pause(s);
+            return 0;
         }
+        if (!s->paused) seat_do_pause(s);
+        if (s->fd >= 0) close(s->fd);
+        s->fd = fresh;
     }
     seat_do_resume(s);
     return 0;
@@ -162,7 +167,7 @@ static void poll_active(struct x12_seat *s) {
     sd_bus_message_read(m, "b", &active);
     sd_bus_message_unref(m);
     sd_bus_error_free(&err);
-    if (active == s->last_active) {
+    if (active == s->last_active && !(active && s->paused)) {
         return;
     }
     s->last_active = active;
@@ -294,7 +299,7 @@ static int logind_attach(struct x12_seat *s) {
             int raw = -1;
             // The borrowed fd expires with the reply.
             if (sd_bus_message_read(m, "hb", &raw, &inactive) > 0 && raw >= 0)
-                s->fd = fcntl(raw, F_DUPFD_CLOEXEC, 0);
+                s->fd = fcntl(raw, F_DUPFD_CLOEXEC, 3);
             sd_bus_message_unref(m);
             m = NULL;
             if (s->fd >= 0) {
@@ -390,7 +395,7 @@ int x12_seat_input_open(const char *path, int flags) {
                                NULL, &reply, "uu", major(st.st_rdev), minor(st.st_rdev));
     int fd = -1, raw = -1, paused = 0;
     if (r >= 0 && sd_bus_message_read(reply, "hb", &raw, &paused) > 0 && !paused)
-        fd = fcntl(raw, F_DUPFD_CLOEXEC, 0);
+        fd = fcntl(raw, F_DUPFD_CLOEXEC, 3);
     sd_bus_message_unref(reply);
     if (fd >= 0) {
         int old = fcntl(fd, F_GETFL);
@@ -487,7 +492,7 @@ void x12_seat_pump(struct x12_seat *s) {
         if (clock_gettime(CLOCK_MONOTONIC,&t)) return;
         uint64_t now=(uint64_t)t.tv_sec*1000 + t.tv_nsec/1000000;
         if (now >= s->next_active_ms) {
-            s->next_active_ms=now+100;
+            s->next_active_ms=now+500;
             poll_active(s);
         }
     }

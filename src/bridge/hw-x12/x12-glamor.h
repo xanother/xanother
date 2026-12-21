@@ -39,9 +39,9 @@ int x12_glamor_export_pixmap(PixmapPtr pixmap, int *fd, uint32_t *stride,
 int x12_glamor_target_create(ScreenPtr pScreen, uint32_t w, uint32_t h,
                              int *fd, uint32_t *stride, uint64_t *modifier);
 void x12_glamor_target_destroy(void);
-int x12_glamor_target_blit(ScreenPtr pScreen, RegionPtr rgn);
+void x12_glamor_target_blit(ScreenPtr pScreen, RegionPtr rgn);
 // the blit destination hops to the buffer the server stopped scanning
-void x12_glamor_target_flip(RegionPtr submitted);
+void x12_glamor_target_flip(void);
 int x12_glamor_target_current(void);
 // cpu readback of a glamor texture pixmap, dix top down bgrx rows
 int x12_glamor_read_texture(PixmapPtr pixmap, int x, int y, int w, int h,

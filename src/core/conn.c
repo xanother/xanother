@@ -22,12 +22,17 @@ uint64_t x12_now_ns(void) {
     return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
 }
 
-// one scratch frame per encode, the server is single threaded
-static uint8_t frame_scratch[X12_IO_BUF];
-
 void x12_conn_init(struct x12_conn *c, int fd) {
+    static uint64_t next_incarnation;
+    // a caller may re-use a slot after teardown; close any descriptors
+    // whose ownership had not yet been consumed before zeroing the record.
+    if (c->fd >= 0 || c->parked || c->n_in_fds || c->n_out_fds || c->netbuf) {
+        x12_conn_release_fds(c);
+        free(c->netbuf);
+    }
     memset(c, 0, sizeof *c);
     c->fd = fd;
+    c->incarnation = ++next_incarnation;
     // the caller attaches the tls object and the net flag for network
     // transports right after, unix starts with fd passing live
     x12_objects_init(&c->objects);
@@ -61,27 +66,22 @@ static struct x12_conn *resume_target;
 
 uint64_t x12_conn_mint_session(struct x12_conn *c) {
     // the token names the session across reconnects, it only has to be
-    // unguessable inside the resume window. a weak fallback would let a
-    // local peer guess the token and hijack the windows and the scene
-    // presence, so without entropy there is no session at all
+    // unguessable inside the resume window
     uint64_t token = 0;
     int fd = open("/dev/urandom", O_RDONLY | O_CLOEXEC);
     if (fd >= 0) {
-        if (read(fd, &token, sizeof token) == (ssize_t)sizeof token) {
-            // zero is the "no session" marker, never hand it out
-            if (token == 0) {
-                token = 1;
-            }
-        } else {
-            token = 0;
+        size_t used = 0;
+        while (used < sizeof token) {
+            ssize_t n = read(fd, (uint8_t *)&token + used, sizeof token - used);
+            if (n < 0 && errno == EINTR) continue;
+            if (n <= 0) break;
+            used += (size_t)n;
         }
         close(fd);
+        if (used != sizeof token) token = 0;
     }
     if (token == 0) {
-        // the connection still runs to the end of its lifetime, but
-        // nothing parks on disconnect: the park gate refuses a zero
-        // token and the resume handler has nothing to find
-        fprintf(stderr, "x12-server: no entropy, session resume disabled\n");
+        fprintf(stderr, "x12-server: cannot create session token without entropy\n");
         c->resume_token = 0;
         return 0;
     }
@@ -113,6 +113,9 @@ int x12_conn_park(struct x12_conn *c, uint64_t ttl_ns) {
     // either side go back to the kernel instead of vanishing with the
     // counters
     x12_conn_release_fds(c);
+    free(c->netbuf);
+    c->netbuf = NULL;
+    c->netbuf_len = 0;
     c->in_len = 0;
     c->motion_tail = 0;
     c->out_len = 0;
@@ -131,6 +134,18 @@ struct x12_conn *x12_conn_resume(struct x12_conn *fresh, uint64_t token) {
         if (p->resume_token != token) {
             continue;
         }
+        // the token alone is a bearer secret: a network resume must
+        // also come from the peer identity that parked the session,
+        // unix resumes are already bound by the accept-time uid check
+        // A missing peer identity cannot safely authenticate a network
+        // resume; the token must never be its only binding.
+        if (p->net && (!p->peer[0] || !fresh->peer[0] ||
+                       strcmp(p->peer, fresh->peer) != 0)) {
+            return 0;
+        }
+        if (p->net && !fresh->authed) {
+            return 0;
+        }
         // the transport moves into the parked slot and the fresh conn
         // closes: the scene keeps pointing at the session it knows. the
         // out queue moves too, the events hello already earned are
@@ -147,8 +162,14 @@ struct x12_conn *x12_conn_resume(struct x12_conn *fresh, uint64_t token) {
                fresh->n_out_fds * sizeof fresh->out_fds[0]);
         p->n_out_fds = fresh->n_out_fds;
         p->out_fds_sent = fresh->out_fds_sent;
+        memcpy(p->in_fds, fresh->in_fds,
+               fresh->n_in_fds * sizeof fresh->in_fds[0]);
+        p->n_in_fds = fresh->n_in_fds;
+        fresh->n_in_fds = 0;
         p->parked = 0;
         p->dead = 0;
+        p->authed = fresh->authed;
+        snprintf(p->peer, sizeof p->peer, "%s", fresh->peer);
         // the token belonged to the session that just came home, the
         // fresh conn loses it: a later disconnect of its own must not
         // park a session that does not exist under a stale token
@@ -247,7 +268,7 @@ int x12_conn_event_ts(struct x12_conn *c, const x12_iface_desc *iface,
     }
     size_t written = 0;
     int rc = x12_encode(iface, msg, object, ts,
-                        args, nargs, frame_scratch, sizeof frame_scratch,
+                        args, nargs, c->frame_scratch, sizeof c->frame_scratch,
                         &written);
     if (rc == X12_ERR_CAP) {
         // the client stopped reading its events, dropping them would
@@ -265,7 +286,7 @@ int x12_conn_event_ts(struct x12_conn *c, const x12_iface_desc *iface,
                  !strcmp(evt, "motion") && !strcmp(iface->name, "x12_pointer");
     if (motion && c->motion_tail == written && written <= c->out_len &&
         c->motion_object == object && c->motion_surface == args[0].u64) {
-        memcpy(c->out + c->out_len - written, frame_scratch, written);
+        memcpy(c->out + c->out_len - written, c->frame_scratch, written);
         return 0;
     }
     c->motion_tail = 0;
@@ -273,7 +294,7 @@ int x12_conn_event_ts(struct x12_conn *c, const x12_iface_desc *iface,
     // keeps the big payloads small on the wire
     size_t wrapped = x12_net_wrap(c->net, c->out + c->out_len,
                                   X12_IO_BUF - c->out_len,
-                                  frame_scratch, written);
+                                  c->frame_scratch, written);
     if (wrapped == 0) {
         fprintf(stderr, "x12-server: stalled fd=%d queued=%zu next=%s bytes=%zu\n",
                 c->fd, c->out_len, evt, written);
@@ -292,6 +313,10 @@ int x12_conn_event_ts(struct x12_conn *c, const x12_iface_desc *iface,
 int x12_conn_event_fd(struct x12_conn *c, const x12_iface_desc *iface,
                       const char *evt, uint32_t object, x12_arg *args,
                       size_t nargs, size_t fd_arg_index, int fd) {
+    if (fd_arg_index >= nargs || fd < 0) {
+        if (fd >= 0) close(fd);
+        return -1;
+    }
     if (c->tls || c->net) {
         // fd passing does not exist past unix sockets: refuse the
         // event loudly instead of queueing a descriptor the flush
@@ -316,13 +341,15 @@ int x12_conn_event_fd(struct x12_conn *c, const x12_iface_desc *iface,
     // connection fd stream, the client maps it onto a growing received
     // list; the counter never resets, a second fd event on the same
     // connection must not collide with the first
-    args[fd_arg_index].u64 = c->out_fds_sent++;
+    const uint64_t fd_index = c->out_fds_sent;
+    args[fd_arg_index].u64 = fd_index;
     c->out_fds[c->n_out_fds++] = fd;
     if (x12_conn_event(c, iface, evt, object, args, nargs) != 0) {
         c->n_out_fds--;
         close(fd);
         return -1;
     }
+    c->out_fds_sent = fd_index + 1;
     x12_conn_flush(c);
     return 0;
 }
@@ -471,6 +498,7 @@ int x12_conn_read(struct x12_conn *c,
     else {
         c->in_len += (size_t)n;
     }
+    int fd_overflow = (mh.msg_flags & MSG_CTRUNC) != 0;
     for (struct cmsghdr *cm = CMSG_FIRSTHDR(&mh); cm; cm = CMSG_NXTHDR(&mh, cm)) {
         if (cm->cmsg_level != SOL_SOCKET || cm->cmsg_type != SCM_RIGHTS) {
             continue;
@@ -482,8 +510,13 @@ int x12_conn_read(struct x12_conn *c,
                 c->in_fds[c->n_in_fds++] = fds[i];
             } else {
                 close(fds[i]);
+                fd_overflow = 1;
             }
         }
+    }
+    if (fd_overflow) {
+        x12_conn_kill(c, "incoming file descriptor queue overflow");
+        return -1;
     }
     return x12_conn_pump(c, on_frame);
 }
@@ -515,7 +548,14 @@ int x12_conn_pump(struct x12_conn *c,
         if (resume_target) {
             struct x12_conn *p = resume_target;
             resume_target = 0;
+            // Keep the destination bound explicit: the fresh connection
+            // can already contain bytes delivered with the resume request.
             size_t rest = c->in_len - off;
+            if (p->in_len > X12_IO_BUF || rest > X12_IO_BUF - p->in_len) {
+                x12_conn_kill(p, "resumed input batch overflow");
+                c->in_len = 0;
+                return -1;
+            }
             memcpy(p->in + p->in_len, c->in + off, rest);
             p->in_len += rest;
             c->in_len = 0;
