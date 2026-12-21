@@ -8,7 +8,8 @@ int drmModePageFlip(int fd, uint32_t crtc, uint32_t fb_id, uint32_t flags, void 
 }
 static void check_pq_flip(void) {
     uint32_t pixels[]={0,0x12345678,0,0x2fffffffu,0x00100200,0};
-    uint32_t dst[8]={0};
+    static uint32_t dst[8];
+    memset(dst, 0, sizeof dst);
     struct x12_bufref src={.format=X12_FORMAT_PQ10,.width=2,.height=2,
         .stride=12,.pixels=(const uint8_t *)pixels,.dmabuf_fd=-1};
     n_out_slots=1;
